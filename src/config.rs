@@ -64,6 +64,8 @@ impl CidrBlock {
 pub struct Config {
     pub port: u16,
     pub db_path: String,
+    pub payload_dir: String,
+    pub max_payload_bytes: usize,
     pub admin_username: String,
     pub admin_password: String,
     pub jwt_secret: String,
@@ -79,6 +81,13 @@ impl Config {
             .context("PORT must be a valid u16")?;
 
         let db_path = env::var("DB_PATH").unwrap_or_else(|_| "./data/kamism.db".to_string());
+        let payload_dir =
+            env::var("PAYLOAD_DIR").unwrap_or_else(|_| "./data/payloads".to_string());
+        let max_payload_mb: usize = env::var("MAX_PAYLOAD_MB")
+            .unwrap_or_else(|_| "32".to_string())
+            .parse()
+            .context("MAX_PAYLOAD_MB must be a positive integer")?;
+        let max_payload_bytes = max_payload_mb.clamp(1, 512) * 1024 * 1024;
 
         let admin_username = env::var("ADMIN_USERNAME")
             .unwrap_or_else(|_| "admin".to_string())
@@ -141,6 +150,8 @@ impl Config {
         Ok(Self {
             port,
             db_path,
+            payload_dir,
+            max_payload_bytes,
             admin_username,
             admin_password,
             jwt_secret,

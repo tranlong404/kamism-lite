@@ -1,7 +1,7 @@
 use crate::{
     build_app,
     config::Config,
-    crypto::{decrypt_text, encrypt_text, generate_card_code},
+    crypto::{decrypt_chunk, decrypt_text, derive_transport_key, encrypt_text, generate_card_code},
     rate_limit::RateLimiter,
     state::AppState,
 };
@@ -11,12 +11,15 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqlitePoolOptions;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tower::ServiceExt;
+use uuid::Uuid;
 
-async fn test_app() -> axum::Router {
+async fn test_app() -> (axum::Router, PathBuf) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -28,9 +31,15 @@ async fn test_app() -> axum::Router {
         .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
 
+    let payload_dir =
+        std::env::temp_dir().join(format!("kamism-test-payloads-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&payload_dir).unwrap();
+
     let config = Arc::new(Config {
         port: 3000,
         db_path: ":memory:".into(),
+        payload_dir: payload_dir.to_string_lossy().to_string(),
+        max_payload_bytes: 32 * 1024 * 1024,
         admin_username: "admin".into(),
         admin_password: "super-strong-test-password-123".into(),
         jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef".into(),
@@ -44,7 +53,7 @@ async fn test_app() -> axum::Router {
         rate_limiter: Arc::new(RateLimiter::new()),
         started_at: Instant::now(),
     };
-    build_app(state)
+    (build_app(state), payload_dir)
 }
 
 async fn json_req(
@@ -90,14 +99,12 @@ fn crypto_and_card_gen_roundtrip() {
 
 #[tokio::test]
 async fn full_license_lifecycle_flow() {
-    let app = test_app().await;
+    let (app, payload_dir) = test_app().await;
 
-    // 1. Health
     let (st, health) = json_req(&app, "GET", "/api/health", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(health["ok"], true);
 
-    // 2. Login
     let (st, login) = json_req(
         &app,
         "POST",
@@ -109,7 +116,6 @@ async fn full_license_lifecycle_flow() {
     assert_eq!(st, StatusCode::OK);
     let token = login["token"].as_str().unwrap().to_string();
 
-    // 3. Create app
     let (st, created_app) = json_req(
         &app,
         "POST",
@@ -122,7 +128,6 @@ async fn full_license_lifecycle_flow() {
     let app_id = created_app["item"]["id"].as_str().unwrap().to_string();
     let api_key = created_app["item"]["api_key"].as_str().unwrap().to_string();
 
-    // 4. Generate 2 keys (1 day, max 1 device)
     let (st, gen_res) = json_req(
         &app,
         "POST",
@@ -142,7 +147,6 @@ async fn full_license_lifecycle_flow() {
     assert_eq!(gen_res["count"], 2);
     let code = gen_res["codes"][0].as_str().unwrap().to_string();
 
-    // 5. Activate on dev-1
     let (_, act1) = json_req(
         &app,
         "POST",
@@ -159,7 +163,6 @@ async fn full_license_lifecycle_flow() {
     .await;
     assert_eq!(act1["success"], true);
 
-    // 6. Second device rejected (max_devices = 1)
     let (_, act2) = json_req(
         &app,
         "POST",
@@ -175,7 +178,6 @@ async fn full_license_lifecycle_flow() {
     .await;
     assert_eq!(act2["success"], false);
 
-    // 7. Verify dev-1 succeeds
     let (_, ver) = json_req(
         &app,
         "POST",
@@ -191,7 +193,6 @@ async fn full_license_lifecycle_flow() {
     .await;
     assert_eq!(ver["success"], true);
 
-    // 8. Unbind dev-1, then dev-2 can activate
     let (_, unb) = json_req(
         &app,
         "POST",
@@ -222,7 +223,6 @@ async fn full_license_lifecycle_flow() {
     .await;
     assert_eq!(act2_ok["success"], true);
 
-    // 9. Blacklist dev-2 -> verify fails
     let (st, _) = json_req(
         &app,
         "POST",
@@ -247,4 +247,200 @@ async fn full_license_lifecycle_flow() {
     )
     .await;
     assert_eq!(ver_blocked["success"], false);
+
+    let _ = std::fs::remove_dir_all(&payload_dir);
+}
+
+#[tokio::test]
+async fn payload_upload_and_stream_flow() {
+    let (app, payload_dir) = test_app().await;
+
+    let (_, login) = json_req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "super-strong-test-password-123" })),
+    )
+    .await;
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (_, created_app) = json_req(
+        &app,
+        "POST",
+        "/api/apps",
+        Some(&token),
+        Some(json!({ "name": "ModApp", "version": "2.0.0" })),
+    )
+    .await;
+    let app_id = created_app["item"]["id"].as_str().unwrap().to_string();
+    let api_key = created_app["item"]["api_key"].as_str().unwrap().to_string();
+
+    let (_, gen_res) = json_req(
+        &app,
+        "POST",
+        "/api/cards/generate",
+        Some(&token),
+        Some(json!({
+            "app_id": app_id,
+            "count": 1,
+            "duration_seconds": 3600,
+            "max_devices": 1
+        })),
+    )
+    .await;
+    let code = gen_res["codes"][0].as_str().unwrap().to_string();
+
+    // 150 KB synthetic payload (> 2 chunks of 64 KiB)
+    let raw_payload: Vec<u8> = (0..153_600).map(|i| (i % 251) as u8).collect();
+    let expected_sha = hex::encode(Sha256::digest(&raw_payload));
+
+    let boundary = "----kamismboundary7e3a";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{0}\r\nContent-Disposition: form-data; name=\"version\"\r\n\r\n2.1.0\r\n\
+             --{0}\r\nContent-Disposition: form-data; name=\"notes\"\r\n\r\narm64 runtime payload\r\n\
+             --{0}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"arm64-v8a.so\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n",
+            boundary
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(&raw_payload);
+    mp_body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+
+    let upload_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/apps/{}/payloads", app_id))
+        .header(header::AUTHORIZATION, format!("Bearer {}", token))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={}", boundary),
+        )
+        .body(Body::from(mp_body))
+        .unwrap();
+
+    let upload_resp = app.clone().oneshot(upload_req).await.unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let upload_bytes = upload_resp.into_body().collect().await.unwrap().to_bytes();
+    let upload_json: Value = serde_json::from_slice(&upload_bytes).unwrap();
+    assert_eq!(upload_json["item"]["sha256"], expected_sha);
+
+    // 1. Raw stream with auto_activate = true
+    let stream_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/payload/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "api_key": api_key,
+                "app_id": app_id,
+                "card_code": code,
+                "device_id": "android-hwid-1",
+                "auto_activate": true,
+                "encrypted": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let stream_resp = app.clone().oneshot(stream_req).await.unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let cache_hdr = stream_resp
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cache_hdr.contains("no-store"));
+    assert_eq!(
+        stream_resp
+            .headers()
+            .get("X-Payload-SHA256")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        expected_sha
+    );
+    let streamed_bytes = stream_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(streamed_bytes.as_ref(), raw_payload.as_slice());
+
+    // 2. Encrypted stream (chunked AES-256-GCM)
+    let enc_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/payload/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "api_key": api_key,
+                "app_id": app_id,
+                "card_code": code,
+                "device_id": "android-hwid-1",
+                "encrypted": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let enc_resp = app.clone().oneshot(enc_req).await.unwrap();
+    assert_eq!(enc_resp.status(), StatusCode::OK);
+    assert_eq!(
+        enc_resp
+            .headers()
+            .get("X-Payload-Enc")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "aes-256-gcm-chunked"
+    );
+    let nonce_hex = enc_resp
+        .headers()
+        .get("X-Payload-Nonce")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let nonce_bytes: [u8; 12] = hex::decode(&nonce_hex).unwrap().try_into().unwrap();
+    let transport_key = derive_transport_key(&api_key, &code, "android-hwid-1", &nonce_hex);
+
+    let enc_bytes = enc_resp.into_body().collect().await.unwrap().to_bytes();
+    let mut cursor = 0usize;
+    let mut chunk_idx = 0u32;
+    let mut reconstructed = Vec::new();
+    while cursor < enc_bytes.len() {
+        let len = u32::from_be_bytes(enc_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        let plain = decrypt_chunk(
+            &transport_key,
+            &nonce_bytes,
+            chunk_idx,
+            &enc_bytes[cursor..cursor + len],
+        )
+        .unwrap();
+        cursor += len;
+        chunk_idx += 1;
+        reconstructed.extend_from_slice(&plain);
+    }
+    assert_eq!(reconstructed, raw_payload);
+
+    // 3. Unauthorized second device rejected
+    let (bad_st, bad_json) = json_req(
+        &app,
+        "POST",
+        "/api/v1/payload/stream",
+        None,
+        Some(json!({
+            "api_key": api_key,
+            "app_id": app_id,
+            "card_code": code,
+            "device_id": "android-hwid-2",
+            "auto_activate": true
+        })),
+    )
+    .await;
+    assert_eq!(bad_st, StatusCode::FORBIDDEN);
+    assert_eq!(bad_json["success"], false);
+
+    let _ = std::fs::remove_dir_all(&payload_dir);
 }

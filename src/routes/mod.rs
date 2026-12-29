@@ -5,6 +5,7 @@ pub mod blacklist;
 pub mod cards;
 pub mod dashboard;
 pub mod logs;
+pub mod payloads;
 pub mod public_api;
 pub mod settings;
 
@@ -35,6 +36,7 @@ pub fn api_router(state: AppState) -> Router<AppState> {
         .merge(activations::router())
         .merge(blacklist::router())
         .merge(logs::router())
+        .merge(payloads::router(state.config.max_payload_bytes))
         .merge(settings::router())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
 

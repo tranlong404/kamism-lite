@@ -1,20 +1,27 @@
 use crate::{
-    crypto::hash_api_key,
+    crypto::{decrypt_chunk, derive_transport_key, encrypt_chunk, hash_api_key},
     rate_limit::extract_client_ip,
     routes::{logs::record_audit, now_iso, parse_iso, to_iso},
     state::AppState,
     webhook::dispatch_webhook,
 };
 use axum::{
+    body::Body,
     extract::{ConnectInfo, Extension, State},
-    http::HeaderMap,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use bytes::Bytes;
 use chrono::{Duration, Utc};
+use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use std::path::Path as FsPath;
+use tokio::io::AsyncReadExt;
+use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -42,12 +49,25 @@ pub struct UnbindRequest {
     pub device_id: String,
 }
 
+#[derive(Deserialize)]
+pub struct PayloadRequest {
+    pub api_key: String,
+    pub app_id: String,
+    pub card_code: String,
+    pub device_id: String,
+    pub device_name: Option<String>,
+    pub auto_activate: Option<bool>,
+    pub encrypted: Option<bool>,
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/v1/activate", post(activate))
         .route("/v1/verify", post(verify))
         .route("/v1/unbind", post(unbind))
+        .route("/v1/payload/meta", post(payload_meta))
+        .route("/v1/payload/stream", post(payload_stream))
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -64,6 +84,10 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 
 fn err_json(message: &str) -> Json<Value> {
     Json(json!({ "success": false, "message": message }))
+}
+
+fn err_resp(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "success": false, "message": message }))).into_response()
 }
 
 async fn check_maintenance(state: &AppState) -> Option<String> {
@@ -136,6 +160,205 @@ async fn resolve_app(
     Ok((id, allow_unbind != 0, wh_url, wh_sec))
 }
 
+struct LicenseAccess {
+    app_id: String,
+    wh_url: String,
+    wh_sec: String,
+    expires_at: Option<String>,
+    remaining_seconds: Option<i64>,
+    max_devices: i64,
+    bound_devices: i64,
+    metadata: Value,
+    activated_now: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_license(
+    state: &AppState,
+    ip: &str,
+    app_id: &str,
+    api_key: &str,
+    card_code: &str,
+    device_id: &str,
+    device_name: &str,
+    auto_activate: bool,
+) -> Result<LicenseAccess, (StatusCode, String)> {
+    if let Some(msg) = check_maintenance(state).await {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
+    }
+
+    if let Some(reason) = is_blacklisted(state, ip, device_id).await {
+        record_audit(
+            &state.pool,
+            "blocked",
+            "client",
+            Some(app_id),
+            Some(card_code),
+            Some(device_id),
+            ip,
+            reason,
+        )
+        .await;
+        return Err((StatusCode::FORBIDDEN, reason.to_string()));
+    }
+
+    let (app_id, _, wh_url, wh_sec) = resolve_app(state, app_id, api_key)
+        .await
+        .map_err(|msg| (StatusCode::UNAUTHORIZED, msg.to_string()))?;
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+
+    let card: Option<(String, String, i64, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, status, duration_seconds, max_devices, metadata, expires_at
+         FROM cards WHERE app_id = ?1 AND code = ?2",
+    )
+    .bind(&app_id)
+    .bind(card_code)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+
+    let Some((card_id, status, duration_secs, max_devices, metadata_str, expires_at)) = card
+    else {
+        return Err((StatusCode::FORBIDDEN, "Invalid license key".into()));
+    };
+
+    match status.as_str() {
+        "disabled" => return Err((StatusCode::FORBIDDEN, "License key is disabled".into())),
+        "frozen" => return Err((StatusCode::FORBIDDEN, "License key is frozen".into())),
+        "expired" => return Err((StatusCode::FORBIDDEN, "License key has expired".into())),
+        "unused" if !auto_activate => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "License key has not been activated".into(),
+            ));
+        }
+        _ => {}
+    }
+
+    let now = Utc::now();
+    let now_str = to_iso(now);
+
+    if status == "active" && duration_secs > 0 {
+        if let Some(exp) = expires_at.as_deref().and_then(parse_iso) {
+            if exp <= now {
+                let _ = sqlx::query("UPDATE cards SET status = 'expired' WHERE id = ?1")
+                    .bind(&card_id)
+                    .execute(&mut *tx)
+                    .await;
+                let _ = tx.commit().await;
+                return Err((StatusCode::FORBIDDEN, "License key has expired".into()));
+            }
+        }
+    }
+
+    let existing_act: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM activations WHERE card_id = ?1 AND device_id = ?2",
+    )
+    .bind(&card_id)
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+
+    let bound_devices: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM activations WHERE card_id = ?1")
+            .bind(&card_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(0);
+
+    let (final_bound, activated_now) = if let Some((act_id,)) = existing_act {
+        sqlx::query(
+            "UPDATE activations SET last_verified_at = ?1, ip_address = ?2,
+             device_name = CASE WHEN ?3 = '' THEN device_name ELSE ?3 END WHERE id = ?4",
+        )
+        .bind(&now_str)
+        .bind(ip)
+        .bind(device_name)
+        .bind(&act_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+        (bound_devices, false)
+    } else if auto_activate {
+        if bound_devices >= max_devices {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Device limit reached for this license key".into(),
+            ));
+        }
+        let act_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO activations (id, card_id, app_id, device_id, device_name, ip_address, activated_at, last_verified_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        )
+        .bind(&act_id)
+        .bind(&card_id)
+        .bind(&app_id)
+        .bind(device_id)
+        .bind(device_name)
+        .bind(ip)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to bind device".into()))?;
+        (bound_devices + 1, status == "unused")
+    } else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Device is not bound to this license key".into(),
+        ));
+    };
+
+    let final_expires_at = if status == "unused" {
+        let exp = if duration_secs > 0 {
+            Some(to_iso(now + Duration::seconds(duration_secs)))
+        } else {
+            None
+        };
+        sqlx::query(
+            "UPDATE cards SET status = 'active', activated_at = ?1, expires_at = ?2 WHERE id = ?3",
+        )
+        .bind(&now_str)
+        .bind(&exp)
+        .bind(&card_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to activate key".into()))?;
+        exp
+    } else {
+        expires_at
+    };
+
+    tx.commit()
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+
+    let remaining_seconds = final_expires_at
+        .as_deref()
+        .and_then(parse_iso)
+        .map(|exp| (exp - now).num_seconds().max(0));
+
+    let metadata: Value = serde_json::from_str(&metadata_str).unwrap_or_else(|_| json!({}));
+
+    Ok(LicenseAccess {
+        app_id,
+        wh_url,
+        wh_sec,
+        expires_at: final_expires_at,
+        remaining_seconds,
+        max_devices,
+        bound_devices: final_bound,
+        metadata,
+        activated_now,
+    })
+}
+
 async fn activate(
     State(state): State<AppState>,
     maybe_addr: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -154,168 +377,28 @@ async fn activate(
         return err_json("card_code and device_id are required");
     }
 
-    if let Some(msg) = check_maintenance(&state).await {
-        return err_json(&msg);
-    }
-
-    if let Some(reason) = is_blacklisted(&state, &ip, device_id).await {
-        record_audit(
-            &state.pool,
-            "blocked",
-            "client",
-            Some(body.app_id.trim()),
-            Some(card_code),
-            Some(device_id),
-            &ip,
-            reason,
-        )
-        .await;
-        return err_json(reason);
-    }
-
-    let (app_id, _, wh_url, wh_sec) =
-        match resolve_app(&state, &body.app_id, &body.api_key).await {
-            Ok(v) => v,
-            Err(msg) => return err_json(msg),
-        };
-
-    let mut tx = match state.pool.begin().await {
-        Ok(t) => t,
-        Err(_) => return err_json("Internal error"),
-    };
-
-    let card: Option<(String, String, i64, i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, status, duration_seconds, max_devices, metadata, expires_at
-         FROM cards WHERE app_id = ?1 AND code = ?2",
+    let dev_name = body.device_name.as_deref().unwrap_or("").trim();
+    let access = match authorize_license(
+        &state,
+        &ip,
+        body.app_id.trim(),
+        &body.api_key,
+        card_code,
+        device_id,
+        dev_name,
+        true,
     )
-    .bind(&app_id)
-    .bind(card_code)
-    .fetch_optional(&mut *tx)
     .await
-    .unwrap_or(None);
-
-    let Some((card_id, status, duration_secs, max_devices, metadata_str, expires_at)) = card
-    else {
-        return err_json("Invalid license key");
+    {
+        Ok(a) => a,
+        Err((_, msg)) => return err_json(&msg),
     };
-
-    if status == "disabled" {
-        return err_json("License key is disabled");
-    }
-    if status == "frozen" {
-        return err_json("License key is frozen");
-    }
-    if status == "expired" {
-        return err_json("License key has expired");
-    }
-
-    let now = Utc::now();
-    let now_str = to_iso(now);
-
-    if status == "active" && duration_secs > 0 {
-        if let Some(exp) = expires_at.as_deref().and_then(parse_iso) {
-            if exp <= now {
-                let _ = sqlx::query("UPDATE cards SET status = 'expired' WHERE id = ?1")
-                    .bind(&card_id)
-                    .execute(&mut *tx)
-                    .await;
-                let _ = tx.commit().await;
-                return err_json("License key has expired");
-            }
-        }
-    }
-
-    // Check if device already bound
-    let existing_act: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM activations WHERE card_id = ?1 AND device_id = ?2",
-    )
-    .bind(&card_id)
-    .bind(device_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .unwrap_or(None);
-
-    let dev_name = body.device_name.unwrap_or_default().trim().to_string();
-    let bound_devices: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM activations WHERE card_id = ?1")
-            .bind(&card_id)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap_or(0);
-
-    let final_bound = if let Some((act_id,)) = existing_act {
-        let _ = sqlx::query(
-            "UPDATE activations SET last_verified_at = ?1, ip_address = ?2, device_name = CASE WHEN ?3 = '' THEN device_name ELSE ?3 END WHERE id = ?4",
-        )
-        .bind(&now_str)
-        .bind(&ip)
-        .bind(&dev_name)
-        .bind(&act_id)
-        .execute(&mut *tx)
-        .await;
-        bound_devices
-    } else {
-        if bound_devices >= max_devices {
-            return err_json("Device limit reached for this license key");
-        }
-        let act_id = Uuid::new_v4().to_string();
-        if sqlx::query(
-            "INSERT INTO activations (id, card_id, app_id, device_id, device_name, ip_address, activated_at, last_verified_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-        )
-        .bind(&act_id)
-        .bind(&card_id)
-        .bind(&app_id)
-        .bind(device_id)
-        .bind(&dev_name)
-        .bind(&ip)
-        .bind(&now_str)
-        .execute(&mut *tx)
-        .await
-        .is_err()
-        {
-            return err_json("Failed to bind device");
-        }
-        bound_devices + 1
-    };
-
-    let final_expires_at = if status == "unused" {
-        let exp = if duration_secs > 0 {
-            Some(to_iso(now + Duration::seconds(duration_secs)))
-        } else {
-            None
-        };
-        if sqlx::query(
-            "UPDATE cards SET status = 'active', activated_at = ?1, expires_at = ?2 WHERE id = ?3",
-        )
-        .bind(&now_str)
-        .bind(&exp)
-        .bind(&card_id)
-        .execute(&mut *tx)
-        .await
-        .is_err()
-        {
-            return err_json("Failed to activate key");
-        }
-        exp
-    } else {
-        expires_at
-    };
-
-    if tx.commit().await.is_err() {
-        return err_json("Internal error");
-    }
-
-    let remaining_seconds = final_expires_at
-        .as_deref()
-        .and_then(parse_iso)
-        .map(|exp| (exp - now).num_seconds().max(0));
 
     record_audit(
         &state.pool,
         "activate",
         "client",
-        Some(&app_id),
+        Some(&access.app_id),
         Some(card_code),
         Some(device_id),
         &ip,
@@ -324,19 +407,17 @@ async fn activate(
     .await;
 
     dispatch_webhook(
-        wh_url,
-        wh_sec,
+        access.wh_url,
+        access.wh_sec,
         "card.activated",
         json!({
-            "app_id": app_id,
+            "app_id": access.app_id,
             "card_code": card_code,
             "device_id": device_id,
             "ip_address": ip,
-            "expires_at": final_expires_at,
+            "expires_at": access.expires_at,
         }),
     );
-
-    let meta_val: Value = serde_json::from_str(&metadata_str).unwrap_or_else(|_| json!({}));
 
     Json(json!({
         "success": true,
@@ -344,11 +425,11 @@ async fn activate(
         "data": {
             "card_code": card_code,
             "status": "active",
-            "expires_at": final_expires_at,
-            "remaining_seconds": remaining_seconds,
-            "max_devices": max_devices,
-            "bound_devices": final_bound,
-            "metadata": meta_val,
+            "expires_at": access.expires_at,
+            "remaining_seconds": access.remaining_seconds,
+            "max_devices": access.max_devices,
+            "bound_devices": access.bound_devices,
+            "metadata": access.metadata,
         }
     }))
 }
@@ -371,99 +452,35 @@ async fn verify(
         return err_json("card_code and device_id are required");
     }
 
-    if let Some(msg) = check_maintenance(&state).await {
-        return err_json(&msg);
-    }
-
-    if let Some(reason) = is_blacklisted(&state, &ip, device_id).await {
-        record_audit(
-            &state.pool,
-            "blocked",
-            "client",
-            Some(body.app_id.trim()),
-            Some(card_code),
-            Some(device_id),
-            &ip,
-            reason,
-        )
-        .await;
-        return err_json(reason);
-    }
-
-    let (app_id, _, _, _) = match resolve_app(&state, &body.app_id, &body.api_key).await {
-        Ok(v) => v,
-        Err(msg) => return err_json(msg),
+    let access = match authorize_license(
+        &state,
+        &ip,
+        body.app_id.trim(),
+        &body.api_key,
+        card_code,
+        device_id,
+        "",
+        false,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err((_, msg)) => return err_json(&msg),
     };
 
-    let card: Option<(String, String, i64, i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, status, duration_seconds, max_devices, metadata, expires_at
-         FROM cards WHERE app_id = ?1 AND code = ?2",
+    let latest_payload: Option<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT version, filename, size_bytes, sha256 FROM payloads WHERE app_id = ?1 AND is_active = 1 LIMIT 1",
     )
-    .bind(&app_id)
-    .bind(card_code)
+    .bind(&access.app_id)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
-
-    let Some((card_id, status, duration_secs, max_devices, metadata_str, expires_at)) = card
-    else {
-        return err_json("Invalid license key");
-    };
-
-    match status.as_str() {
-        "unused" => return err_json("License key has not been activated"),
-        "disabled" => return err_json("License key is disabled"),
-        "frozen" => return err_json("License key is frozen"),
-        "expired" => return err_json("License key has expired"),
-        _ => {}
-    }
-
-    let now = Utc::now();
-    let remaining_seconds = if duration_secs > 0 {
-        if let Some(exp) = expires_at.as_deref().and_then(parse_iso) {
-            if exp <= now {
-                let _ = sqlx::query("UPDATE cards SET status = 'expired' WHERE id = ?1")
-                    .bind(&card_id)
-                    .execute(&state.pool)
-                    .await;
-                return err_json("License key has expired");
-            }
-            Some((exp - now).num_seconds().max(0))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let act: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM activations WHERE card_id = ?1 AND device_id = ?2",
-    )
-    .bind(&card_id)
-    .bind(device_id)
-    .fetch_optional(&state.pool)
-    .await
-    .unwrap_or(None);
-
-    let Some((act_id,)) = act else {
-        return err_json("Device is not bound to this license key");
-    };
-
-    let now_str = now_iso();
-    let _ = sqlx::query(
-        "UPDATE activations SET last_verified_at = ?1, ip_address = ?2 WHERE id = ?3",
-    )
-    .bind(&now_str)
-    .bind(&ip)
-    .bind(&act_id)
-    .execute(&state.pool)
-    .await;
 
     record_audit(
         &state.pool,
         "verify",
         "client",
-        Some(&app_id),
+        Some(&access.app_id),
         Some(card_code),
         Some(device_id),
         &ip,
@@ -471,16 +488,20 @@ async fn verify(
     )
     .await;
 
-    let meta_val: Value = serde_json::from_str(&metadata_str).unwrap_or_else(|_| json!({}));
-
     Json(json!({
         "success": true,
         "message": "Valid",
         "data": {
-            "expires_at": expires_at,
-            "remaining_seconds": remaining_seconds,
-            "max_devices": max_devices,
-            "metadata": meta_val,
+            "expires_at": access.expires_at,
+            "remaining_seconds": access.remaining_seconds,
+            "max_devices": access.max_devices,
+            "metadata": access.metadata,
+            "latest_payload": latest_payload.map(|(version, filename, size_bytes, sha256)| json!({
+                "version": version,
+                "filename": filename,
+                "size_bytes": size_bytes,
+                "sha256": sha256,
+            })),
         }
     }))
 }
@@ -566,4 +587,317 @@ async fn unbind(
         Ok(_) => err_json("Device is not bound to this license key"),
         Err(_) => err_json("Internal error"),
     }
+}
+
+async fn payload_meta(
+    State(state): State<AppState>,
+    maybe_addr: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(body): Json<PayloadRequest>,
+) -> Response {
+    let peer = maybe_addr.map(|Extension(ConnectInfo(addr))| addr);
+    let ip = extract_client_ip(peer, &headers, &state.config.trusted_proxies);
+
+    if !state.rate_limiter.check("payload_meta", &ip, 30, 60) {
+        return err_resp(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+    let device_id = body.device_id.trim();
+    let card_code = body.card_code.trim();
+    if device_id.is_empty() || card_code.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "card_code and device_id are required");
+    }
+
+    let dev_name = body.device_name.as_deref().unwrap_or("").trim();
+    let access = match authorize_license(
+        &state,
+        &ip,
+        body.app_id.trim(),
+        &body.api_key,
+        card_code,
+        device_id,
+        dev_name,
+        body.auto_activate.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err((status, msg)) => return err_resp(status, &msg),
+    };
+
+    let row: Option<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT version, filename, size_bytes, sha256 FROM payloads WHERE app_id = ?1 AND is_active = 1 LIMIT 1",
+    )
+    .bind(&access.app_id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    let Some((version, filename, size_bytes, sha256)) = row else {
+        return err_resp(StatusCode::NOT_FOUND, "No active payload for this app");
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "success": true,
+            "data": {
+                "version": version,
+                "filename": filename,
+                "size_bytes": size_bytes,
+                "sha256": sha256,
+                "expires_at": access.expires_at,
+                "remaining_seconds": access.remaining_seconds,
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn payload_stream(
+    State(state): State<AppState>,
+    maybe_addr: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(body): Json<PayloadRequest>,
+) -> Response {
+    let peer = maybe_addr.map(|Extension(ConnectInfo(addr))| addr);
+    let ip = extract_client_ip(peer, &headers, &state.config.trusted_proxies);
+
+    if !state.rate_limiter.check("payload_stream", &ip, 10, 60) {
+        return err_resp(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+    let device_id = body.device_id.trim();
+    let card_code = body.card_code.trim();
+    if device_id.is_empty() || card_code.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "card_code and device_id are required");
+    }
+
+    let dev_name = body.device_name.as_deref().unwrap_or("").trim();
+    let access = match authorize_license(
+        &state,
+        &ip,
+        body.app_id.trim(),
+        &body.api_key,
+        card_code,
+        device_id,
+        dev_name,
+        body.auto_activate.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err((status, msg)) => return err_resp(status, &msg),
+    };
+
+    let row: Option<(String, String, String, String, i64, String)> = sqlx::query_as(
+        "SELECT id, version, filename, storage_path, size_bytes, sha256
+         FROM payloads WHERE app_id = ?1 AND is_active = 1 LIMIT 1",
+    )
+    .bind(&access.app_id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    let Some((payload_id, version, filename, storage_path, size_bytes, sha256)) = row else {
+        return err_resp(StatusCode::NOT_FOUND, "No active payload for this app");
+    };
+
+    let full_path = FsPath::new(&state.config.payload_dir).join(&storage_path);
+    let mut file = match tokio::fs::File::open(&full_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::error!("Failed opening encrypted payload {:?}: {}", full_path, e);
+            return err_resp(StatusCode::NOT_FOUND, "Payload file missing on disk");
+        }
+    };
+
+    let mut disk_nonce = [0u8; 12];
+    if file.read_exact(&mut disk_nonce).await.is_err() {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Corrupt payload header");
+    }
+
+    let _ = sqlx::query("UPDATE payloads SET download_count = download_count + 1 WHERE id = ?1")
+        .bind(&payload_id)
+        .execute(&state.pool)
+        .await;
+
+    record_audit(
+        &state.pool,
+        "payload_stream",
+        "client",
+        Some(&access.app_id),
+        Some(card_code),
+        Some(device_id),
+        &ip,
+        &format!(
+            "Streamed {} v{} ({} bytes){}",
+            filename,
+            version,
+            size_bytes,
+            if access.activated_now { " [auto-activated]" } else { "" }
+        ),
+    )
+    .await;
+
+    dispatch_webhook(
+        access.wh_url,
+        access.wh_sec,
+        "payload.streamed",
+        json!({
+            "app_id": access.app_id,
+            "card_code": card_code,
+            "device_id": device_id,
+            "ip_address": ip,
+            "version": version,
+            "sha256": sha256,
+        }),
+    );
+
+    let use_enc = body.encrypted.unwrap_or(false);
+    let mut wire_nonce = [0u8; 12];
+    let wire_nonce_hex = if use_enc {
+        rand::thread_rng().fill_bytes(&mut wire_nonce);
+        hex::encode(wire_nonce)
+    } else {
+        String::new()
+    };
+    let transport_key = if use_enc {
+        Some(derive_transport_key(
+            body.api_key.trim(),
+            card_code,
+            device_id,
+            &wire_nonce_hex,
+        ))
+    } else {
+        None
+    };
+
+    let master_key = state.config.master_key;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+
+    tokio::spawn(async move {
+        let mut chunk_idx: u32 = 0;
+        let mut len_buf = [0u8; 4];
+
+        loop {
+            match file.read_exact(&mut len_buf).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+
+            let cipher_len = u32::from_be_bytes(len_buf) as usize;
+            if cipher_len == 0 || cipher_len > 128 * 1024 {
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Invalid encrypted frame length",
+                    )))
+                    .await;
+                break;
+            }
+
+            let mut disk_cipher = vec![0u8; cipher_len];
+            if let Err(e) = file.read_exact(&mut disk_cipher).await {
+                let _ = tx.send(Err(e)).await;
+                break;
+            }
+
+            let plain = match decrypt_chunk(&master_key, &disk_nonce, chunk_idx, &disk_cipher) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                        .await;
+                    break;
+                }
+            };
+
+            let out_bytes = if let Some(tkey) = transport_key.as_ref() {
+                let wire_cipher = match encrypt_chunk(tkey, &wire_nonce, chunk_idx, &plain) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(e.to_string())))
+                            .await;
+                        break;
+                    }
+                };
+                let mut frame = Vec::with_capacity(4 + wire_cipher.len());
+                frame.extend_from_slice(&(wire_cipher.len() as u32).to_be_bytes());
+                frame.extend_from_slice(&wire_cipher);
+                Bytes::from(frame)
+            } else {
+                Bytes::from(plain)
+            };
+
+            chunk_idx = chunk_idx.saturating_add(1);
+            if tx.send(Ok(out_bytes)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+    );
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&version) {
+        h.insert("X-Payload-Version", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&sha256) {
+        h.insert("X-Payload-SHA256", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&filename) {
+        h.insert("X-Payload-Filename", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&size_bytes.to_string()) {
+        h.insert("X-Payload-Plaintext-Size", v);
+    }
+    let exp_val = access.expires_at.as_deref().unwrap_or("lifetime");
+    if let Ok(v) = HeaderValue::from_str(exp_val) {
+        h.insert("X-License-Expires", v);
+    }
+    let rem_val = access
+        .remaining_seconds
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "-1".to_string());
+    if let Ok(v) = HeaderValue::from_str(&rem_val) {
+        h.insert("X-License-Remaining", v);
+    }
+
+    if use_enc {
+        h.insert(
+            "X-Payload-Enc",
+            HeaderValue::from_static("aes-256-gcm-chunked"),
+        );
+        h.insert("X-Payload-Chunk-Size", HeaderValue::from_static("65536"));
+        if let Ok(v) = HeaderValue::from_str(&wire_nonce_hex) {
+            h.insert("X-Payload-Nonce", v);
+        }
+    } else {
+        h.insert("X-Payload-Enc", HeaderValue::from_static("none"));
+        if let Ok(v) = HeaderValue::from_str(&size_bytes.to_string()) {
+            h.insert(header::CONTENT_LENGTH, v);
+        }
+    }
+
+    resp
 }

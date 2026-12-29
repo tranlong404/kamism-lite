@@ -8,7 +8,7 @@ Single-binary, single-owner license key management server and dashboard (**Rust 
 
 - **Single Static Binary**: Embedded React dashboard served alongside `/api/*` on `PORT`.
 - **SQLite (WAL Mode)**: Auto-migrates on boot, atomic `.db` backup download (`VACUUM INTO`), auto-pruned audit logs.
-- **Apps**: Per-app `api_key` (AES-256-GCM encrypted at rest, HMAC-SHA256 indexed), key rotation, pause/resume toggle, self-unbind toggle, HMAC-SHA256 signed webhooks with SSRF guard.
+- **Apps & Encrypted Payloads**: Per-app `api_key` (AES-256-GCM at rest), key rotation, pause/resume toggle, HMAC-SHA256 webhooks with SSRF guard, and disk-backed encrypted payload uploads (`64 KiB` chunked AES-256-GCM) streamed runtime-only (`O(1)` RAM, `Cache-Control: no-store`).
 - **License Keys**: Batch generator (1–1000 keys, custom prefix & segments, seconds/presets/lifetime, 1–100 max devices, notes), bulk extend/shorten/disable/delete, freeze/unfreeze countdown, TXT/CSV export.
 - **Devices & Blacklist**: View bound HWIDs, 1-click unbind or reset all HWIDs, IP & Device/HWID blacklists, in-memory rate limiting (`TRUSTED_PROXIES` aware), global maintenance mode.
 - **Drop-in Public API**: `POST /api/v1/activate`, `POST /api/v1/verify`, `POST /api/v1/unbind`, `GET /api/health`.
@@ -31,6 +31,8 @@ Set these in Botkeep's environment / secrets panel:
 | `JWT_SECRET` | Yes | — | Min 32 random chars (`openssl rand -hex 32`) |
 | `ADMIN_USERNAME` | No | `admin` | Admin login username |
 | `DB_PATH` | No | `./data/kamism.db` | SQLite file path |
+| `PAYLOAD_DIR` | No | `./data/payloads` | Encrypted payload storage folder |
+| `MAX_PAYLOAD_MB` | No | `32` | Max uploaded payload size in MB (`1..512`) |
 | `PORT` | No | `3000` | Injected automatically by Botkeep |
 | `MASTER_KEY` | No | Derived from `JWT_SECRET` | Optional 64-hex-char AES-256-GCM key |
 | `TRUSTED_PROXIES` | No | empty | Comma-separated proxy IPs/CIDRs |
@@ -84,3 +86,17 @@ Set these in Botkeep's environment / secrets panel:
   "device_id": "hwid-12345"
 }
 ```
+
+### `POST /api/v1/payload/meta` & `POST /api/v1/payload/stream`
+```json
+{
+  "app_id": "<APP_ID>",
+  "api_key": "<API_KEY>",
+  "card_code": "KAMI-XXXX-XXXX-XXXX-XXXX",
+  "device_id": "hwid-12345",
+  "auto_activate": true,
+  "encrypted": false
+}
+```
+- `Cache-Control: no-store` enforced on all payload streams (runtime-only delivery).
+- Set `"encrypted": true` for per-request chunked AES-256-GCM transport (`X-Payload-Nonce`, key `SHA-256(api_key:card_code:device_id:nonce)`).

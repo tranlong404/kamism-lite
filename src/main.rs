@@ -21,9 +21,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
@@ -37,8 +35,6 @@ pub fn build_app(state: AppState) -> Router {
         .nest("/api", routes::api_router(state.clone()))
         .fallback(static_files::serve_spa)
         .layer(CatchPanicLayer::new())
-        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
-        .layer(CompressionLayer::new())
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -61,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::fs::create_dir_all(parent).await?;
         }
     }
+    tokio::fs::create_dir_all(&config.payload_dir).await?;
 
     let connect_opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", config.db_path))?
         .create_if_missing(true)

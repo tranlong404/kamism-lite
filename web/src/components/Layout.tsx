@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   LogOut,
   Moon,
+  Package,
   ScrollText,
   Settings,
   ShieldBan,
@@ -18,6 +19,7 @@ import { applyTheme, clearToken, getTheme } from '../lib/api';
 const navItems = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/apps', label: 'Apps', icon: AppWindow },
+  { to: '/payloads', label: 'Payloads', icon: Package },
   { to: '/cards', label: 'License Keys', icon: KeyRound },
   { to: '/activations', label: 'Devices', icon: Activity },
   { to: '/blacklist', label: 'Blacklist', icon: ShieldBan },

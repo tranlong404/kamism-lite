@@ -5,6 +5,7 @@ import Layout from './components/Layout';
 import Login from './pages/Login';
 import Dashboard from './pages/Dashboard';
 import Apps from './pages/Apps';
+import Payloads from './pages/Payloads';
 import Cards from './pages/Cards';
 import Activations from './pages/Activations';
 import Blacklist from './pages/Blacklist';
@@ -37,6 +38,7 @@ export default function App() {
         >
           <Route index element={<Dashboard />} />
           <Route path="apps" element={<Apps />} />
+          <Route path="payloads" element={<Payloads />} />
           <Route path="cards" element={<Cards />} />
           <Route path="activations" element={<Activations />} />
           <Route path="blacklist" element={<Blacklist />} />

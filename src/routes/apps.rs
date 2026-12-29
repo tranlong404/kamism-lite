@@ -258,6 +258,9 @@ async fn delete_app(
         return Err(AppError::NotFound("App not found".into()));
     }
 
+    let app_payload_dir = std::path::Path::new(&state.config.payload_dir).join(&id);
+    let _ = tokio::fs::remove_dir_all(&app_payload_dir).await;
+
     record_audit(
         &state.pool,
         "app_deleted",

@@ -5,10 +5,12 @@ edition = "2021"
 description = "Lightweight single-binary license key management server and dashboard"
 
 [dependencies]
-axum = { version = "0.7", features = ["macros"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "fs"] }
+axum = { version = "0.7", features = ["macros", "multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "fs", "net", "io-util"] }
+tokio-stream = "0.1"
+bytes = "1"
 tower = "0.4"
-tower-http = { version = "0.5", features = ["cors", "trace", "compression-gzip", "limit", "catch-panic"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "catch-panic"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "macros", "migrate"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -43,7 +43,18 @@ jobs:
           sudo apt-get install -y musl-tools
 
       - name: Run unit & integration tests
-        run: cargo test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --color=never 2>&1 | tee test.log || {
+            echo '### cargo test failed' >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 120 test.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            ERR_TAIL=$(tail -n 30 test.log | tr '\n' ' ')
+            echo "::error::cargo test failed: ${ERR_TAIL}"
+            exit 1
+          }
 
       - name: Build static Linux binary (musl)
         env:

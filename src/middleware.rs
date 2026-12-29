@@ -23,7 +23,8 @@ pub async fn require_admin(
         Some(t) if !t.is_empty() => t,
         _ => {
             // Allow ?token= only on GET /api/settings/backup for direct browser downloads
-            let is_backup = req.uri().path() == "/api/settings/backup";
+            let path = req.uri().path();
+            let is_backup = path == "/settings/backup" || path == "/api/settings/backup";
             if is_backup {
                 req.uri()
                     .query()

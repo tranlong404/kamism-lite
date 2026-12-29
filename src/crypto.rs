@@ -1,7 +1,4 @@
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
-};
+use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Utc};
 use hmac::{Hmac, Mac};
@@ -134,8 +131,66 @@ pub fn generate_card_code(prefix: &str, segment_count: usize, segment_len: usize
     parts.join("-")
 }
 
+#[allow(dead_code)]
 pub fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+pub const PAYLOAD_CHUNK_SIZE: usize = 65536;
+
+pub fn derive_chunk_nonce(base: &[u8; 12], chunk_idx: u32) -> [u8; 12] {
+    let mut out = *base;
+    let idx_bytes = chunk_idx.to_be_bytes();
+    for i in 0..4 {
+        out[8 + i] ^= idx_bytes[i];
+    }
+    out
+}
+
+pub fn encrypt_chunk(
+    key: &[u8; 32],
+    base_nonce: &[u8; 12],
+    chunk_idx: u32,
+    plain: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| anyhow!("Failed to init AES-256-GCM cipher: {}", e))?;
+    let chunk_nonce = derive_chunk_nonce(base_nonce, chunk_idx);
+    let nonce = Nonce::from_slice(&chunk_nonce);
+    cipher
+        .encrypt(nonce, plain)
+        .map_err(|e| anyhow!("Chunk encrypt failed: {}", e))
+}
+
+pub fn decrypt_chunk(
+    key: &[u8; 32],
+    base_nonce: &[u8; 12],
+    chunk_idx: u32,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| anyhow!("Failed to init AES-256-GCM cipher: {}", e))?;
+    let chunk_nonce = derive_chunk_nonce(base_nonce, chunk_idx);
+    let nonce = Nonce::from_slice(&chunk_nonce);
+    cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|e| anyhow!("Chunk decrypt failed: {}", e))
+}
+
+pub fn derive_transport_key(
+    api_key: &str,
+    card_code: &str,
+    device_id: &str,
+    nonce_hex: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(
+        format!("{}:{}:{}:{}", api_key, card_code, device_id, nonce_hex).as_bytes(),
+    );
+    let digest = hasher.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&digest);
+    arr
 }
