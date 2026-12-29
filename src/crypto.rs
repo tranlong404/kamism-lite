@@ -30,14 +30,16 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub fn hash_api_key(key: &str, master_key: &[u8; 32]) -> String {
-    let mut mac = HmacSha256::new_from_slice(master_key).expect("HMAC accepts any key size");
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(master_key)
+        .expect("HMAC accepts any key size");
     mac.update(b"kamism-api-key:");
     mac.update(key.as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
 
 pub fn sign_webhook(secret: &str, payload: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret.as_bytes())
+        .expect("HMAC accepts any key size");
     mac.update(payload);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
