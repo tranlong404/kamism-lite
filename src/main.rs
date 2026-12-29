@@ -29,7 +29,8 @@ pub fn build_app(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers(Any);
 
     Router::new()
         .nest("/api", routes::api_router(state.clone()))

@@ -150,10 +150,10 @@ async fn resolve_app(
     .bind(&key_hash)
     .fetch_optional(&state.pool)
     .await
-    .map_err(|_| "Internal error")?;
+    .map_err(|_| "Service temporarily unavailable")?;
 
     let (id, status, allow_unbind, wh_url, wh_sec) =
-        row.ok_or("Invalid app_id or api_key")?;
+        row.ok_or("Invalid app configuration")?;
     if status != "active" {
         return Err("Application is paused");
     }
@@ -210,7 +210,7 @@ async fn authorize_license(
         .pool
         .begin()
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Service temporarily unavailable".into()))?;
 
     let card: Option<(String, String, i64, i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, status, duration_seconds, max_devices, metadata, expires_at
@@ -220,7 +220,7 @@ async fn authorize_license(
     .bind(card_code)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Service temporarily unavailable".into()))?;
 
     let Some((card_id, status, duration_secs, max_devices, metadata_str, expires_at)) = card
     else {
@@ -263,7 +263,7 @@ async fn authorize_license(
     .bind(device_id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Service temporarily unavailable".into()))?;
 
     let bound_devices: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM activations WHERE card_id = ?1")
@@ -283,7 +283,7 @@ async fn authorize_license(
         .bind(&act_id)
         .execute(&mut *tx)
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Service temporarily unavailable".into()))?;
         (bound_devices, false)
     } else if auto_activate {
         if bound_devices >= max_devices {
@@ -306,7 +306,7 @@ async fn authorize_license(
         .bind(&now_str)
         .execute(&mut *tx)
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to bind device".into()))?;
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Activation failed, please try again".into()))?;
         (bound_devices + 1, status == "unused")
     } else {
         return Err((
@@ -329,7 +329,7 @@ async fn authorize_license(
         .bind(&card_id)
         .execute(&mut *tx)
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to activate key".into()))?;
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Activation failed, please try again".into()))?;
         exp
     } else {
         expires_at
@@ -337,7 +337,7 @@ async fn authorize_license(
 
     tx.commit()
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()))?;
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Service temporarily unavailable".into()))?;
 
     let remaining_seconds = final_expires_at
         .as_deref()
@@ -374,7 +374,7 @@ async fn activate(
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
     if device_id.is_empty() || card_code.is_empty() {
-        return err_json("card_code and device_id are required");
+        return err_json("License key and device ID are required");
     }
 
     let dev_name = body.device_name.as_deref().unwrap_or("").trim();
@@ -449,7 +449,7 @@ async fn verify(
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
     if device_id.is_empty() || card_code.is_empty() {
-        return err_json("card_code and device_id are required");
+        return err_json("License key and device ID are required");
     }
 
     let access = match authorize_license(
@@ -521,7 +521,7 @@ async fn unbind(
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
     if device_id.is_empty() || card_code.is_empty() {
-        return err_json("card_code and device_id are required");
+        return err_json("License key and device ID are required");
     }
 
     if let Some(msg) = check_maintenance(&state).await {
@@ -585,7 +585,7 @@ async fn unbind(
             Json(json!({ "success": true, "message": "Device unbound" }))
         }
         Ok(_) => err_json("Device is not bound to this license key"),
-        Err(_) => err_json("Internal error"),
+        Err(_) => err_json("Service temporarily unavailable"),
     }
 }
 
@@ -604,7 +604,7 @@ async fn payload_meta(
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
     if device_id.is_empty() || card_code.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "card_code and device_id are required");
+        return err_resp(StatusCode::BAD_REQUEST, "License key and device ID are required");
     }
 
     let dev_name = body.device_name.as_deref().unwrap_or("").trim();
@@ -633,7 +633,7 @@ async fn payload_meta(
     .unwrap_or(None);
 
     let Some((version, filename, size_bytes, sha256)) = row else {
-        return err_resp(StatusCode::NOT_FOUND, "No active payload for this app");
+        return err_resp(StatusCode::NOT_FOUND, "No release available for this app");
     };
 
     (
@@ -668,7 +668,7 @@ async fn payload_stream(
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
     if device_id.is_empty() || card_code.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "card_code and device_id are required");
+        return err_resp(StatusCode::BAD_REQUEST, "License key and device ID are required");
     }
 
     let dev_name = body.device_name.as_deref().unwrap_or("").trim();
@@ -698,7 +698,7 @@ async fn payload_stream(
     .unwrap_or(None);
 
     let Some((payload_id, version, filename, storage_path, size_bytes, sha256)) = row else {
-        return err_resp(StatusCode::NOT_FOUND, "No active payload for this app");
+        return err_resp(StatusCode::NOT_FOUND, "No release available for this app");
     };
 
     let full_path = FsPath::new(&state.config.payload_dir).join(&storage_path);
@@ -706,13 +706,13 @@ async fn payload_stream(
         Ok(f) => f,
         Err(e) => {
             tracing::error!("Failed opening encrypted payload {:?}: {}", full_path, e);
-            return err_resp(StatusCode::NOT_FOUND, "Payload file missing on disk");
+            return err_resp(StatusCode::NOT_FOUND, "Update package is temporarily unavailable");
         }
     };
 
     let mut disk_nonce = [0u8; 12];
     if file.read_exact(&mut disk_nonce).await.is_err() {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Corrupt payload header");
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Update package is temporarily unavailable");
     }
 
     let _ = sqlx::query("UPDATE payloads SET download_count = download_count + 1 WHERE id = ?1")
@@ -852,9 +852,13 @@ async fn payload_stream(
     );
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+        HeaderValue::from_static("no-transform, no-store, no-cache, must-revalidate, max-age=0"),
     );
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(
+        "X-Accel-Buffering",
+        HeaderValue::from_static("no"),
+    );
     h.insert(
         "X-Content-Type-Options",
         HeaderValue::from_static("nosniff"),
