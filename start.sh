@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="${KAMISM_REPO:-tranlong404/kamism}"
+REPO="${KAMISM_REPO:-tranlong404/kamism-lite}"
 BIN="./kamism-lite"
 URL="https://github.com/${REPO}/releases/latest/download/kamism-lite-linux-x86_64"
 

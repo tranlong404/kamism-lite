@@ -38,7 +38,7 @@ Set these in Botkeep's environment / secrets panel:
 | `TRUSTED_PROXIES` | No | empty | Comma-separated proxy IPs/CIDRs |
 
 ### Option A — Auto-fetch via `start.sh` (Recommended)
-1. Connect `https://github.com/tranlong404/kamism` in Botkeep.
+1. Connect `https://github.com/tranlong404/kamism-lite` in Botkeep.
 2. Set the startup command to:
    ```sh
    sh start.sh
@@ -46,7 +46,7 @@ Set these in Botkeep's environment / secrets panel:
    `start.sh` downloads `kamism-lite-linux-x86_64` from GitHub Releases on first boot (set `KAMISM_AUTO_UPDATE=1` to pull latest on every restart) and executes it directly—no Rust compilation on Botkeep.
 
 ### Option B — Direct Binary Upload
-1. Download `kamism-lite-linux-x86_64` from [Releases](https://github.com/tranlong404/kamism/releases/latest).
+1. Download `kamism-lite-linux-x86_64` from [Releases](https://github.com/tranlong404/kamism-lite/releases/latest).
 2. Upload it (or zip it) to Botkeep and set the startup command to:
    ```sh
    chmod +x ./kamism-lite-linux-x86_64 && ./kamism-lite-linux-x86_64
