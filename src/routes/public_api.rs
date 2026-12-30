@@ -1,7 +1,7 @@
 use crate::{
     crypto::{decrypt_chunk, derive_transport_key, encrypt_chunk, hash_api_key},
     rate_limit::extract_client_ip,
-    routes::{logs::record_audit, now_iso, parse_iso, to_iso},
+    routes::{logs::record_audit, parse_iso, to_iso},
     state::AppState,
     webhook::dispatch_webhook,
 };
