@@ -1,11 +1,13 @@
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use chrono::{Duration, Utc};
+use ed25519_dalek::{Signer, SigningKey};
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use rand::Rng;
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -199,4 +201,114 @@ pub fn derive_transport_key(
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&digest);
     arr
+}
+
+pub const WATERMARK_MAGIC: &[u8; 16] = b"KM_WM_SLOT_V1\0\0\0";
+pub const WATERMARK_PATCH_PREFIX: &[u8; 8] = b"KMWM0001";
+pub const WATERMARK_SLOT_LEN: usize = 64;
+
+pub fn ed25519_public_hex(seed: &[u8; 32]) -> String {
+    let sk = SigningKey::from_bytes(seed);
+    hex::encode(sk.verifying_key().to_bytes())
+}
+
+pub fn ed25519_sign_hex(seed: &[u8; 32], message: &[u8]) -> String {
+    let sk = SigningKey::from_bytes(seed);
+    let sig = sk.sign(message);
+    hex::encode(sig.to_bytes())
+}
+
+pub fn x25519_handshake(client_pub_hex: &str) -> Result<(String, [u8; 32])> {
+    let raw = hex::decode(client_pub_hex.trim())
+        .map_err(|_| anyhow!("Invalid client_pub hex"))?;
+    if raw.len() != 32 {
+        bail!("client_pub must be 32 bytes (64 hex chars)");
+    }
+    let mut c_bytes = [0u8; 32];
+    c_bytes.copy_from_slice(&raw);
+    let c_pub = X25519PublicKey::from(c_bytes);
+
+    let mut s_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut s_bytes);
+    let s_priv = X25519StaticSecret::from(s_bytes);
+    let s_pub = X25519PublicKey::from(&s_priv);
+
+    let shared = s_priv.diffie_hellman(&c_pub);
+    let shared_bytes = *shared.as_bytes();
+    if shared_bytes.iter().all(|&b| b == 0) {
+        bail!("Rejected low-order X25519 public key");
+    }
+
+    Ok((hex::encode(s_pub.as_bytes()), shared_bytes))
+}
+
+pub fn derive_x25519_transport_key(
+    shared: &[u8; 32],
+    challenge: &str,
+    nonce_hex: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(shared);
+    hasher.update(b":");
+    hasher.update(challenge.as_bytes());
+    hasher.update(b":");
+    hasher.update(nonce_hex.as_bytes());
+    let digest = hasher.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&digest);
+    arr
+}
+
+pub fn build_watermark_block(
+    master_key: &[u8; 32],
+    wm_id: &[u8; 16],
+    card_code: &str,
+    device_id: &str,
+) -> [u8; WATERMARK_SLOT_LEN] {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(master_key)
+        .expect("HMAC accepts any key size");
+    mac.update(wm_id);
+    mac.update(b":");
+    mac.update(card_code.as_bytes());
+    mac.update(b":");
+    mac.update(device_id.as_bytes());
+    let tag = mac.finalize().into_bytes();
+
+    let mut out = [0u8; WATERMARK_SLOT_LEN];
+    out[0..8].copy_from_slice(WATERMARK_PATCH_PREFIX);
+    out[8..24].copy_from_slice(wm_id);
+    out[24..56].copy_from_slice(&tag);
+    out
+}
+
+pub fn verify_watermark_block(
+    master_key: &[u8; 32],
+    block: &[u8; WATERMARK_SLOT_LEN],
+    card_code: &str,
+    device_id: &str,
+) -> bool {
+    if &block[0..8] != WATERMARK_PATCH_PREFIX {
+        return false;
+    }
+    let mut wm_id = [0u8; 16];
+    wm_id.copy_from_slice(&block[8..24]);
+    let expected = build_watermark_block(master_key, &wm_id, card_code, device_id);
+    constant_time_eq(&block[24..56], &expected[24..56])
+}
+
+pub fn find_all_subslice(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            out.push(i);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
 }

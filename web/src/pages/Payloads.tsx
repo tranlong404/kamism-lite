@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Trash2, Upload } from 'lucide-react';
+import { CheckCircle2, Copy, Search, Trash2, Upload } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { api, formatBytes, formatDate } from '../lib/api';
 import type { AppItem } from './Apps';
@@ -14,7 +14,19 @@ interface PayloadItem {
   notes: string;
   is_active: number;
   download_count: number;
+  watermark_offsets?: string;
   created_at: string;
+}
+
+interface LeakMatch {
+  watermark_id: string;
+  app_id: string;
+  card_code: string;
+  device_id: string;
+  ip_address: string;
+  payload_version: string;
+  created_at: string;
+  verified: boolean;
 }
 
 export default function Payloads() {
@@ -26,6 +38,9 @@ export default function Payloads() {
   const [notes, setNotes] = useState('');
   const [activate, setActivate] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [traceFile, setTraceFile] = useState<File | null>(null);
+  const [tracing, setTracing] = useState(false);
+  const [traceMatches, setTraceMatches] = useState<LeakMatch[] | null>(null);
 
   useEffect(() => {
     api<{ items: AppItem[] }>('/apps')
@@ -99,6 +114,26 @@ export default function Payloads() {
       loadPayloads(appId);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed');
+    }
+  };
+
+  const onTrace = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!traceFile) return;
+    setTracing(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', traceFile);
+      const res = await api<{ matches: LeakMatch[] }>('/payloads/trace-leak', {
+        method: 'POST',
+        body: fd,
+      });
+      setTraceMatches(res.matches);
+      toast.success(`Found ${res.matches.length} watermark match(es)`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Trace failed');
+    } finally {
+      setTracing(false);
     }
   };
 
@@ -264,6 +299,64 @@ export default function Payloads() {
           </tbody>
         </table>
       </div>
+
+      <form className="card" style={{ marginTop: 18 }} onSubmit={onTrace}>
+        <h2 style={{ fontSize: 15, margin: '0 0 8px' }}>Trace Leaked Binary (Traitor Watermark)</h2>
+        <p className="page-sub" style={{ marginBottom: 12 }}>
+          Upload any leaked/dumped .so binary to identify the exact license key, device ID, and IP that streamed it.
+        </p>
+        <div className="toolbar" style={{ marginBottom: 0 }}>
+          <input
+            className="input"
+            style={{ maxWidth: 340 }}
+            type="file"
+            onChange={(e) => setTraceFile(e.target.files?.[0] ?? null)}
+            required
+          />
+          <button type="submit" className="btn btn-primary" disabled={!traceFile || tracing}>
+            <Search size={14} /> {tracing ? 'Scanning...' : 'Scan Binary'}
+          </button>
+        </div>
+
+        {traceMatches !== null && (
+          <div style={{ marginTop: 14 }}>
+            {traceMatches.length === 0 ? (
+              <div style={{ color: 'var(--muted)' }}>No KamiSM watermark slots found in this file.</div>
+            ) : (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>License Key</th>
+                      <th>Device ID</th>
+                      <th>IP Address</th>
+                      <th>Version</th>
+                      <th>Streamed</th>
+                      <th>HMAC Verified</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {traceMatches.map((m) => (
+                      <tr key={m.watermark_id}>
+                        <td className="mono">{m.card_code}</td>
+                        <td className="mono">{m.device_id}</td>
+                        <td className="mono">{m.ip_address}</td>
+                        <td>v{m.payload_version}</td>
+                        <td style={{ color: 'var(--muted)' }}>{formatDate(m.created_at)}</td>
+                        <td>
+                          <span className={`badge ${m.verified ? 'badge-active' : 'badge-danger'}`}>
+                            {m.verified ? 'Verified' : 'Invalid'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </form>
     </div>
   );
 }

@@ -1,7 +1,11 @@
 use crate::{
     build_app,
     config::{CidrBlock, Config},
-    crypto::{decrypt_chunk, decrypt_text, derive_transport_key, encrypt_text, generate_card_code},
+    crypto::{
+        decrypt_chunk, decrypt_text, derive_transport_key, derive_x25519_transport_key,
+        ed25519_public_hex, encrypt_text, generate_card_code, WATERMARK_MAGIC,
+        WATERMARK_PATCH_PREFIX,
+    },
     rate_limit::{extract_client_ip, RateLimiter},
     state::AppState,
 };
@@ -9,6 +13,7 @@ use axum::{
     body::Body,
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
 };
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,8 +24,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tower::ServiceExt;
 use uuid::Uuid;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
-async fn test_app() -> (axum::Router, PathBuf) {
+async fn test_app_with_proxies(trusted_proxies: Vec<CidrBlock>) -> (axum::Router, PathBuf) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -36,6 +42,9 @@ async fn test_app() -> (axum::Router, PathBuf) {
         std::env::temp_dir().join(format!("kamism-test-payloads-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&payload_dir).unwrap();
 
+    let signing_key_bytes = [9u8; 32];
+    let signing_public_key_hex = ed25519_public_hex(&signing_key_bytes);
+
     let config = Arc::new(Config {
         bind_addr: "127.0.0.1".into(),
         port: 3000,
@@ -46,7 +55,11 @@ async fn test_app() -> (axum::Router, PathBuf) {
         admin_password: "super-strong-test-password-123".into(),
         jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef".into(),
         master_key: [7u8; 32],
-        trusted_proxies: vec![],
+        signing_key_bytes,
+        signing_public_key_hex,
+        auto_freeze_subnets: 3,
+        auto_freeze_streams: 15,
+        trusted_proxies,
         allowed_origins: vec![],
     });
 
@@ -57,6 +70,10 @@ async fn test_app() -> (axum::Router, PathBuf) {
         started_at: Instant::now(),
     };
     (build_app(state), payload_dir)
+}
+
+async fn test_app() -> (axum::Router, PathBuf) {
+    test_app_with_proxies(vec![]).await
 }
 
 async fn json_req(
@@ -541,6 +558,357 @@ async fn security_headers_lockout_and_input_bounds() {
     )
     .await;
     assert_eq!(locked_st, StatusCode::TOO_MANY_REQUESTS);
+
+    let _ = std::fs::remove_dir_all(&payload_dir);
+}
+
+#[tokio::test]
+async fn x25519_ed25519_watermark_and_leak_trace_flow() {
+    let (app, payload_dir) = test_app().await;
+
+    let (_, login) = json_req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "super-strong-test-password-123" })),
+    )
+    .await;
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (_, settings) = json_req(&app, "GET", "/api/settings", Some(&token), None).await;
+    let pub_hex = settings["signing_public_key"].as_str().unwrap();
+    let pub_bytes: [u8; 32] = hex::decode(pub_hex).unwrap().try_into().unwrap();
+    let verify_key = VerifyingKey::from_bytes(&pub_bytes).unwrap();
+
+    let (_, created_app) = json_req(
+        &app,
+        "POST",
+        "/api/apps",
+        Some(&token),
+        Some(json!({ "name": "ProtectedMod", "version": "3.0.0" })),
+    )
+    .await;
+    let app_id = created_app["item"]["id"].as_str().unwrap().to_string();
+    let api_key = created_app["item"]["api_key"].as_str().unwrap().to_string();
+
+    let (_, gen_res) = json_req(
+        &app,
+        "POST",
+        "/api/cards/generate",
+        Some(&token),
+        Some(json!({
+            "app_id": app_id,
+            "count": 1,
+            "duration_seconds": 3600,
+            "max_devices": 1
+        })),
+    )
+    .await;
+    let code = gen_res["codes"][0].as_str().unwrap().to_string();
+
+    // 140 KB payload with a 64-byte watermark canary placed right across the 64 KiB boundary
+    let mut raw_payload: Vec<u8> = (0..143_360).map(|i| (i % 241) as u8).collect();
+    let wm_offset = 65_520usize;
+    raw_payload[wm_offset..wm_offset + 16].copy_from_slice(WATERMARK_MAGIC);
+    raw_payload[wm_offset + 16..wm_offset + 64].fill(0);
+
+    let boundary = "----kamismwmtest123";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{0}\r\nContent-Disposition: form-data; name=\"version\"\r\n\r\n3.0.0\r\n\
+             --{0}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"arm64-v8a.so\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n",
+            boundary
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(&raw_payload);
+    mp_body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+
+    let upload_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/apps/{}/payloads", app_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={}", boundary),
+                )
+                .body(Body::from(mp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let upload_json: Value = serde_json::from_slice(
+        &upload_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let offsets_json = upload_json["item"]["watermark_offsets"].as_str().unwrap();
+    assert!(offsets_json.contains(&wm_offset.to_string()));
+
+    // Client X25519 ephemeral keypair + challenge
+    let c_priv = X25519StaticSecret::from([17u8; 32]);
+    let c_pub_hex = hex::encode(X25519PublicKey::from(&c_priv).as_bytes());
+    let challenge = "00112233445566778899aabbccddeeff";
+
+    let stream_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/payload/stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "api_key": api_key,
+                        "app_id": app_id,
+                        "card_code": code,
+                        "device_id": "widevine-hwid-99",
+                        "auto_activate": true,
+                        "client_pub": c_pub_hex,
+                        "challenge": challenge
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    assert_eq!(
+        stream_resp.headers().get("X-Payload-Enc").unwrap(),
+        "x25519-aes-256-gcm-chunked"
+    );
+    let spub_hex = stream_resp
+        .headers()
+        .get("X-Server-Pub")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let nonce_hex = stream_resp
+        .headers()
+        .get("X-Payload-Nonce")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let sha_hdr = stream_resp
+        .headers()
+        .get("X-Payload-SHA256")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let exp_hdr = stream_resp
+        .headers()
+        .get("X-License-Expires")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let sig_hdr = stream_resp
+        .headers()
+        .get("X-License-Signature")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let session_tok = stream_resp
+        .headers()
+        .get("X-Session-Token")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Verify Ed25519 signature over KAMISM-V2 message
+    let sig_msg = format!(
+        "KAMISM-V2|{}|{}|{}|{}|{}|{}|{}|{}",
+        app_id, code, "widevine-hwid-99", challenge, spub_hex, nonce_hex, sha_hdr, exp_hdr
+    );
+    let sig_bytes: [u8; 64] = hex::decode(&sig_hdr).unwrap().try_into().unwrap();
+    verify_key
+        .verify(sig_msg.as_bytes(), &Signature::from_bytes(&sig_bytes))
+        .unwrap();
+
+    // Derive transport key & decrypt chunks
+    let spub_bytes: [u8; 32] = hex::decode(&spub_hex).unwrap().try_into().unwrap();
+    let shared = c_priv.diffie_hellman(&X25519PublicKey::from(spub_bytes));
+    let tkey = derive_x25519_transport_key(shared.as_bytes(), challenge, &nonce_hex);
+    let nonce_bytes: [u8; 12] = hex::decode(&nonce_hex).unwrap().try_into().unwrap();
+
+    let enc_bytes = stream_resp.into_body().collect().await.unwrap().to_bytes();
+    let mut cursor = 0usize;
+    let mut chunk_idx = 0u32;
+    let mut leaked_binary = Vec::new();
+    while cursor < enc_bytes.len() {
+        let len = u32::from_be_bytes(enc_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        let plain = decrypt_chunk(&tkey, &nonce_bytes, chunk_idx, &enc_bytes[cursor..cursor + len])
+            .unwrap();
+        cursor += len;
+        chunk_idx += 1;
+        leaked_binary.extend_from_slice(&plain);
+    }
+    assert_eq!(hex::encode(Sha256::digest(&leaked_binary)), sha_hdr);
+    assert_eq!(
+        &leaked_binary[wm_offset..wm_offset + 8],
+        WATERMARK_PATCH_PREFIX
+    );
+
+    // Trace leaked binary back to key & device
+    let mut trace_body = Vec::new();
+    trace_body.extend_from_slice(
+        format!(
+            "--{0}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dump.so\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n",
+            boundary
+        )
+        .as_bytes(),
+    );
+    trace_body.extend_from_slice(&leaked_binary);
+    trace_body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+
+    let trace_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/payloads/trace-leak")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={}", boundary),
+                )
+                .body(Body::from(trace_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trace_resp.status(), StatusCode::OK);
+    let trace_json: Value = serde_json::from_slice(
+        &trace_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(trace_json["matches"][0]["card_code"], code);
+    assert_eq!(trace_json["matches"][0]["device_id"], "widevine-hwid-99");
+    assert_eq!(trace_json["matches"][0]["verified"], true);
+
+    // Heartbeat check + Ed25519 signature verification
+    let hb_chal = "ffeeddccbbaa99887766554433221100";
+    let (hb_st, hb_json) = json_req(
+        &app,
+        "POST",
+        "/api/v1/heartbeat",
+        None,
+        Some(json!({
+            "app_id": app_id,
+            "session_token": session_tok,
+            "device_id": "widevine-hwid-99",
+            "challenge": hb_chal
+        })),
+    )
+    .await;
+    assert_eq!(hb_st, StatusCode::OK);
+    let hb_rem = hb_json["remaining_seconds"].as_i64().unwrap();
+    let hb_mask = hb_json["rolling_mask"].as_str().unwrap();
+    let hb_sig: [u8; 64] = hex::decode(hb_json["signature"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let hb_msg = format!(
+        "KAMISM-HB|{}|{}|{}|{}|{}",
+        session_tok, "widevine-hwid-99", hb_chal, hb_rem, hb_mask
+    );
+    verify_key
+        .verify(hb_msg.as_bytes(), &Signature::from_bytes(&hb_sig))
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&payload_dir);
+}
+
+#[tokio::test]
+async fn velocity_auto_freeze_test() {
+    let trusted = vec![CidrBlock::parse("127.0.0.1").unwrap()];
+    let (app, payload_dir) = test_app_with_proxies(trusted).await;
+
+    let (_, login) = json_req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "super-strong-test-password-123" })),
+    )
+    .await;
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (_, created_app) = json_req(
+        &app,
+        "POST",
+        "/api/apps",
+        Some(&token),
+        Some(json!({ "name": "VelApp" })),
+    )
+    .await;
+    let app_id = created_app["item"]["id"].as_str().unwrap().to_string();
+    let api_key = created_app["item"]["api_key"].as_str().unwrap().to_string();
+
+    let (_, gen_res) = json_req(
+        &app,
+        "POST",
+        "/api/cards/generate",
+        Some(&token),
+        Some(json!({
+            "app_id": app_id,
+            "count": 1,
+            "duration_seconds": 3600,
+            "max_devices": 1
+        })),
+    )
+    .await;
+    let code = gen_res["codes"][0].as_str().unwrap().to_string();
+
+    // Activate from subnet 1, verify from subnets 2, 3 -> allowed; subnet 4 (>3) -> auto-freezes
+    for (idx, ip) in ["198.51.1.10", "198.51.2.10", "198.51.3.10", "198.51.4.10"]
+        .iter()
+        .enumerate()
+    {
+        let uri = if idx == 0 { "/api/v1/activate" } else { "/api/v1/verify" };
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("cf-connecting-ip", *ip)
+                    .body(Body::from(
+                        json!({
+                            "api_key": api_key,
+                            "app_id": app_id,
+                            "card_code": code,
+                            "device_id": "shared-spoofed-hwid"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        if idx < 3 {
+            assert_eq!(body["success"], true);
+        } else {
+            assert_eq!(body["success"], false);
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&payload_dir);
 }

@@ -1,6 +1,7 @@
 use crate::config::CidrBlock;
 use axum::http::HeaderMap;
 use dashmap::DashMap;
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -17,9 +18,28 @@ struct FailureState {
     last_seen: Instant,
 }
 
+#[derive(Debug)]
+struct CardVelocity {
+    window_start: Instant,
+    subnets: HashSet<String>,
+    streams: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveSession {
+    pub app_id: String,
+    pub card_id: String,
+    pub card_code: String,
+    pub device_id: String,
+    pub created_at: Instant,
+    pub last_seen: Instant,
+}
+
 pub struct RateLimiter {
     buckets: DashMap<String, Bucket>,
     failures: DashMap<String, FailureState>,
+    velocities: DashMap<String, CardVelocity>,
+    sessions: DashMap<String, ActiveSession>,
 }
 
 impl RateLimiter {
@@ -27,6 +47,8 @@ impl RateLimiter {
         Self {
             buckets: DashMap::new(),
             failures: DashMap::new(),
+            velocities: DashMap::new(),
+            sessions: DashMap::new(),
         }
     }
 
@@ -104,6 +126,128 @@ impl RateLimiter {
 
     pub fn clear_failures(&self, key: &str) {
         self.failures.remove(key);
+    }
+
+    /// Tracks distinct IPv4 /24 (or IPv6 /48) subnets per card_code in a 1h window.
+    /// Returns true if max_subnets > 0 and distinct subnets exceed max_subnets.
+    pub fn record_subnet_and_check(&self, card_code: &str, ip: &str, max_subnets: u32) -> bool {
+        if max_subnets == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if self.velocities.len() > 10_000 {
+            self.velocities
+                .retain(|_, v| now.duration_since(v.window_start) < Duration::from_secs(3600));
+        }
+
+        let subnet = subnet_key(ip);
+        let mut entry = self
+            .velocities
+            .entry(card_code.to_string())
+            .or_insert_with(|| CardVelocity {
+                window_start: now,
+                subnets: HashSet::new(),
+                streams: 0,
+            });
+
+        if now.duration_since(entry.window_start) >= Duration::from_secs(3600) {
+            entry.window_start = now;
+            entry.subnets.clear();
+            entry.streams = 0;
+        }
+
+        entry.subnets.insert(subnet);
+        entry.subnets.len() > max_subnets as usize
+    }
+
+    /// Tracks payload streams per card_code in a 1h window.
+    /// Returns true if max_streams > 0 and streams exceed max_streams.
+    pub fn record_stream_and_check(&self, card_code: &str, max_streams: u32) -> bool {
+        if max_streams == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut entry = self
+            .velocities
+            .entry(card_code.to_string())
+            .or_insert_with(|| CardVelocity {
+                window_start: now,
+                subnets: HashSet::new(),
+                streams: 0,
+            });
+
+        if now.duration_since(entry.window_start) >= Duration::from_secs(3600) {
+            entry.window_start = now;
+            entry.subnets.clear();
+            entry.streams = 0;
+        }
+
+        entry.streams = entry.streams.saturating_add(1);
+        entry.streams > max_streams
+    }
+
+    pub fn create_session(
+        &self,
+        token: String,
+        app_id: String,
+        card_id: String,
+        card_code: String,
+        device_id: String,
+    ) {
+        let now = Instant::now();
+        if self.sessions.len() > 20_000 {
+            self.sessions
+                .retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(900));
+        }
+        self.sessions.insert(
+            token,
+            ActiveSession {
+                app_id,
+                card_id,
+                card_code,
+                device_id,
+                created_at: now,
+                last_seen: now,
+            },
+        );
+    }
+
+    pub fn touch_session(
+        &self,
+        token: &str,
+        app_id: &str,
+        device_id: &str,
+    ) -> Option<ActiveSession> {
+        let now = Instant::now();
+        let mut entry = self.sessions.get_mut(token)?;
+        if now.duration_since(entry.last_seen) >= Duration::from_secs(900) {
+            drop(entry);
+            self.sessions.remove(token);
+            return None;
+        }
+        if entry.app_id != app_id || entry.device_id != device_id {
+            return None;
+        }
+        entry.last_seen = now;
+        Some(entry.clone())
+    }
+
+    pub fn revoke_card_sessions(&self, card_code: &str) {
+        self.sessions.retain(|_, v| v.card_code != card_code);
+    }
+}
+
+fn subnet_key(raw_ip: &str) -> String {
+    match raw_ip.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            let o = v4.octets();
+            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+        }
+        Ok(IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+        }
+        Err(_) => raw_ip.trim().to_string(),
     }
 }
 

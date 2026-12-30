@@ -48,6 +48,9 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, AppE
         "uptime_seconds": state.started_at.elapsed().as_secs(),
         "db_path": state.config.db_path,
         "db_size_bytes": db_size_bytes,
+        "signing_public_key": state.config.signing_public_key_hex,
+        "auto_freeze_subnets": state.config.auto_freeze_subnets,
+        "auto_freeze_streams": state.config.auto_freeze_streams,
     })))
 }
 

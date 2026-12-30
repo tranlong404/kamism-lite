@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { Download, Save } from 'lucide-react';
+import { Copy, Download, Save } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { api, formatBytes, getToken } from '../lib/api';
 
@@ -9,6 +9,9 @@ interface SettingsData {
   uptime_seconds: number;
   db_path: string;
   db_size_bytes: number;
+  signing_public_key?: string;
+  auto_freeze_subnets?: number;
+  auto_freeze_streams?: number;
 }
 
 export default function Settings() {
@@ -108,6 +111,32 @@ export default function Settings() {
               <div>
                 <span className="stat-label">Uptime: </span>
                 <span>{info.uptime_seconds}s</span>
+              </div>
+              {info.signing_public_key && (
+                <div>
+                  <span className="stat-label">Ed25519 Public Key: </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                    <code className="mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                      {info.signing_public_key}
+                    </code>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-icon"
+                      onClick={() => {
+                        navigator.clipboard.writeText(info.signing_public_key!);
+                        toast.success('Ed25519 public key copied');
+                      }}
+                    >
+                      <Copy size={12} />
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div>
+                <span className="stat-label">Auto-Freeze Thresholds: </span>
+                <span>
+                  {info.auto_freeze_subnets ?? 3} subnets/h · {info.auto_freeze_streams ?? 15} streams/h
+                </span>
               </div>
             </div>
           )}

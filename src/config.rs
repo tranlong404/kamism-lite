@@ -71,6 +71,10 @@ pub struct Config {
     pub admin_password: String,
     pub jwt_secret: String,
     pub master_key: [u8; 32],
+    pub signing_key_bytes: [u8; 32],
+    pub signing_public_key_hex: String,
+    pub auto_freeze_subnets: u32,
+    pub auto_freeze_streams: u32,
     pub trusted_proxies: Vec<CidrBlock>,
     pub allowed_origins: Vec<String>,
 }
@@ -147,6 +151,38 @@ impl Config {
             }
         };
 
+        let signing_key_bytes = match env::var("SIGNING_KEY") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let bytes = hex::decode(raw.trim())
+                    .context("SIGNING_KEY must be a 64-character hex string (32 bytes)")?;
+                if bytes.len() != 32 {
+                    bail!("SIGNING_KEY must decode to exactly 32 bytes (64 hex chars)");
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                arr
+            }
+            _ => {
+                let mut hasher = Sha256::new();
+                hasher.update(&master_key);
+                hasher.update(b":kamism-lite-ed25519-v1");
+                let digest = hasher.finalize();
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&digest);
+                arr
+            }
+        };
+        let signing_public_key_hex = crate::crypto::ed25519_public_hex(&signing_key_bytes);
+
+        let auto_freeze_subnets: u32 = env::var("AUTO_FREEZE_SUBNETS")
+            .unwrap_or_else(|_| "3".to_string())
+            .parse()
+            .context("AUTO_FREEZE_SUBNETS must be a non-negative integer")?;
+        let auto_freeze_streams: u32 = env::var("AUTO_FREEZE_STREAMS")
+            .unwrap_or_else(|_| "15".to_string())
+            .parse()
+            .context("AUTO_FREEZE_STREAMS must be a non-negative integer")?;
+
         let mut trusted_proxies = Vec::new();
         if let Ok(raw) = env::var("TRUSTED_PROXIES") {
             for part in raw.split(',') {
@@ -177,6 +213,10 @@ impl Config {
             admin_password,
             jwt_secret,
             master_key,
+            signing_key_bytes,
+            signing_public_key_hex,
+            auto_freeze_subnets,
+            auto_freeze_streams,
             trusted_proxies,
             allowed_origins,
         })

@@ -21,6 +21,8 @@ rand = "0.8"
 sha2 = "0.10"
 hmac = "0.12"
 aes-gcm = "0.10"
+ed25519-dalek = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 hex = "0.4"
 dashmap = "6"
 rust-embed = "8"

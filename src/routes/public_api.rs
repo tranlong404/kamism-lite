@@ -1,5 +1,8 @@
 use crate::{
-    crypto::{decrypt_chunk, derive_transport_key, encrypt_chunk, hash_api_key},
+    crypto::{
+        build_watermark_block, decrypt_chunk, derive_transport_key, derive_x25519_transport_key,
+        ed25519_sign_hex, encrypt_chunk, hash_api_key, x25519_handshake, WATERMARK_SLOT_LEN,
+    },
     rate_limit::extract_client_ip,
     routes::{logs::record_audit, parse_iso, to_iso},
     state::AppState,
@@ -18,9 +21,11 @@ use chrono::{Duration, Utc};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::Path as FsPath;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -58,6 +63,16 @@ pub struct PayloadRequest {
     pub device_name: Option<String>,
     pub auto_activate: Option<bool>,
     pub encrypted: Option<bool>,
+    pub client_pub: Option<String>,
+    pub challenge: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct HeartbeatRequest {
+    pub app_id: String,
+    pub session_token: String,
+    pub device_id: String,
+    pub challenge: String,
 }
 
 pub fn router() -> Router<AppState> {
@@ -68,6 +83,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/unbind", post(unbind))
         .route("/v1/payload/meta", post(payload_meta))
         .route("/v1/payload/stream", post(payload_stream))
+        .route("/v1/heartbeat", post(heartbeat))
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -180,8 +196,61 @@ async fn resolve_app(
     Ok((id, allow_unbind != 0, wh_url, wh_sec))
 }
 
+async fn freeze_card_for_anomaly(
+    state: &AppState,
+    app_id: &str,
+    card_id: &str,
+    card_code: &str,
+    device_id: &str,
+    ip: &str,
+    reason: &str,
+) {
+    let now_str = to_iso(Utc::now());
+    let _ = sqlx::query(
+        "UPDATE cards SET status = 'frozen', frozen_at = COALESCE(frozen_at, ?1) WHERE id = ?2",
+    )
+    .bind(&now_str)
+    .bind(card_id)
+    .execute(&state.pool)
+    .await;
+    state.rate_limiter.revoke_card_sessions(card_code);
+    record_audit(
+        &state.pool,
+        "security_alert",
+        "system",
+        Some(app_id),
+        Some(card_code),
+        Some(device_id),
+        ip,
+        reason,
+    )
+    .await;
+}
+
+fn apply_watermark_to_chunk(
+    plain: &mut [u8],
+    chunk_start: u64,
+    offsets: &[u64],
+    wm_block: &[u8; WATERMARK_SLOT_LEN],
+) {
+    let chunk_end = chunk_start + plain.len() as u64;
+    for &slot_start in offsets {
+        let slot_end = slot_start + WATERMARK_SLOT_LEN as u64;
+        let ov_start = slot_start.max(chunk_start);
+        let ov_end = slot_end.min(chunk_end);
+        if ov_start < ov_end {
+            let dst_from = (ov_start - chunk_start) as usize;
+            let dst_to = (ov_end - chunk_start) as usize;
+            let src_from = (ov_start - slot_start) as usize;
+            let src_to = (ov_end - slot_start) as usize;
+            plain[dst_from..dst_to].copy_from_slice(&wm_block[src_from..src_to]);
+        }
+    }
+}
+
 struct LicenseAccess {
     app_id: String,
+    card_id: String,
     wh_url: String,
     wh_sec: String,
     expires_at: Option<String>,
@@ -359,6 +428,28 @@ async fn authorize_license(
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Service temporarily unavailable".into()))?;
 
+    // Check subnet velocity anomaly (> N distinct subnets in 1h) -> auto-freeze key
+    if state.rate_limiter.record_subnet_and_check(
+        card_code,
+        ip,
+        state.config.auto_freeze_subnets,
+    ) {
+        freeze_card_for_anomaly(
+            state,
+            &app_id,
+            &card_id,
+            card_code,
+            device_id,
+            ip,
+            "Auto-frozen: excessive distinct subnets in 1h",
+        )
+        .await;
+        return Err((
+            StatusCode::FORBIDDEN,
+            "License key suspended due to unusual activity".into(),
+        ));
+    }
+
     let remaining_seconds = final_expires_at
         .as_deref()
         .and_then(parse_iso)
@@ -368,6 +459,7 @@ async fn authorize_license(
 
     Ok(LicenseAccess {
         app_id,
+        card_id,
         wh_url,
         wh_sec,
         expires_at: final_expires_at,
@@ -397,6 +489,7 @@ async fn activate(
     if let Err(msg) = validate_client_inputs(card_code, device_id, dev_name) {
         return err_json(msg);
     }
+
     let access = match authorize_license(
         &state,
         &ip,
@@ -577,6 +670,7 @@ async fn unbind(
 
     match res {
         Ok(r) if r.rows_affected() > 0 => {
+            state.rate_limiter.revoke_card_sessions(card_code);
             record_audit(
                 &state.pool,
                 "unbind",
@@ -626,6 +720,7 @@ async fn payload_meta(
     if let Err(msg) = validate_client_inputs(card_code, device_id, dev_name) {
         return err_resp(StatusCode::BAD_REQUEST, msg);
     }
+
     let access = match authorize_license(
         &state,
         &ip,
@@ -689,6 +784,7 @@ async fn payload_stream(
     if let Err(msg) = validate_client_inputs(card_code, device_id, dev_name) {
         return err_resp(StatusCode::BAD_REQUEST, msg);
     }
+
     let access = match authorize_license(
         &state,
         &ip,
@@ -705,8 +801,62 @@ async fn payload_stream(
         Err((status, msg)) => return err_resp(status, &msg),
     };
 
-    let row: Option<(String, String, String, String, i64, String)> = sqlx::query_as(
-        "SELECT id, version, filename, storage_path, size_bytes, sha256
+    // Velocity check: stream count per key in 1h
+    if state
+        .rate_limiter
+        .record_stream_and_check(card_code, state.config.auto_freeze_streams)
+    {
+        freeze_card_for_anomaly(
+            &state,
+            &access.app_id,
+            &access.card_id,
+            card_code,
+            device_id,
+            &ip,
+            "Auto-frozen: excessive payload stream rate in 1h",
+        )
+        .await;
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "License key suspended due to unusual activity",
+        );
+    }
+
+    // Check optional v2 X25519 handshake inputs BEFORE opening payload
+    let client_pub_opt = body
+        .client_pub
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let challenge_opt = body
+        .challenge
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let v2_handshake = match (&client_pub_opt, &challenge_opt) {
+        (Some(cpub), Some(chal)) => {
+            if !(16..=64).contains(&chal.len()) || !chal.chars().all(|c| c.is_ascii_hexdigit()) {
+                return err_resp(StatusCode::BAD_REQUEST, "Invalid challenge format");
+            }
+            match x25519_handshake(cpub) {
+                Ok((spub, shared)) => Some((spub, shared, chal.to_ascii_lowercase())),
+                Err(_) => return err_resp(StatusCode::BAD_REQUEST, "Invalid client_pub"),
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "client_pub and challenge must both be provided",
+            );
+        }
+        (None, None) => None,
+    };
+
+    let row: Option<(String, String, String, String, i64, String, String)> = sqlx::query_as(
+        "SELECT id, version, filename, storage_path, size_bytes, sha256, watermark_offsets
          FROM payloads WHERE app_id = ?1 AND is_active = 1 LIMIT 1",
     )
     .bind(&access.app_id)
@@ -714,28 +864,151 @@ async fn payload_stream(
     .await
     .unwrap_or(None);
 
-    let Some((payload_id, version, filename, storage_path, size_bytes, sha256)) = row else {
+    let Some((
+        payload_id,
+        version,
+        filename,
+        storage_path,
+        size_bytes,
+        orig_sha256,
+        wm_offsets_json,
+    )) = row
+    else {
         return err_resp(StatusCode::NOT_FOUND, "No release available for this app");
     };
+
+    let wm_offsets: Vec<u64> = serde_json::from_str(&wm_offsets_json).unwrap_or_default();
 
     let full_path = FsPath::new(&state.config.payload_dir).join(&storage_path);
     let mut file = match tokio::fs::File::open(&full_path).await {
         Ok(f) => f,
         Err(e) => {
             tracing::error!("Failed opening encrypted payload {:?}: {}", full_path, e);
-            return err_resp(StatusCode::NOT_FOUND, "Update package is temporarily unavailable");
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "Update package is temporarily unavailable",
+            );
         }
     };
 
     let mut disk_nonce = [0u8; 12];
     if file.read_exact(&mut disk_nonce).await.is_err() {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Update package is temporarily unavailable");
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Update package is temporarily unavailable",
+        );
     }
+
+    let master_key = state.config.master_key;
+
+    // Generate dynamic per-stream watermark if canary slots exist in this binary
+    let wm_block_opt: Option<[u8; WATERMARK_SLOT_LEN]> = if !wm_offsets.is_empty() {
+        let mut wm_id = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut wm_id);
+        let wm_hex = hex::encode(wm_id);
+        let block = build_watermark_block(&master_key, &wm_id, card_code, device_id);
+
+        let rec_id = Uuid::new_v4().to_string();
+        let now_str = to_iso(Utc::now());
+        if let Err(e) = sqlx::query(
+            "INSERT INTO payload_watermarks (id, watermark_hex, app_id, card_id, card_code, device_id, ip_address, payload_version, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(&rec_id)
+        .bind(&wm_hex)
+        .bind(&access.app_id)
+        .bind(&access.card_id)
+        .bind(card_code)
+        .bind(device_id)
+        .bind(&ip)
+        .bind(&version)
+        .bind(&now_str)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::error!("Failed recording watermark: {}", e);
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Service temporarily unavailable",
+            );
+        }
+        Some(block)
+    } else {
+        None
+    };
+
+    // If watermarked, compute watermarked plaintext SHA-256 via O(1)-RAM streaming pre-pass
+    let final_sha256 = if let Some(wm_block) = wm_block_opt.as_ref() {
+        let mut hasher = Sha256::new();
+        let mut chunk_idx: u32 = 0;
+        let mut plain_offset: u64 = 0;
+        let mut len_buf = [0u8; 4];
+
+        loop {
+            match file.read_exact(&mut len_buf).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(_) => {
+                    return err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Update package is temporarily unavailable",
+                    );
+                }
+            }
+            let cipher_len = u32::from_be_bytes(len_buf) as usize;
+            if cipher_len == 0 || cipher_len > 128 * 1024 {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Update package is temporarily unavailable",
+                );
+            }
+            let mut disk_cipher = vec![0u8; cipher_len];
+            if file.read_exact(&mut disk_cipher).await.is_err() {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Update package is temporarily unavailable",
+                );
+            }
+            let mut plain =
+                match decrypt_chunk(&master_key, &disk_nonce, chunk_idx, &disk_cipher) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Update package is temporarily unavailable",
+                        );
+                    }
+                };
+            apply_watermark_to_chunk(&mut plain, plain_offset, &wm_offsets, wm_block);
+            hasher.update(&plain);
+            plain_offset += plain.len() as u64;
+            chunk_idx = chunk_idx.saturating_add(1);
+        }
+
+        if file.seek(SeekFrom::Start(12)).await.is_err() {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Update package is temporarily unavailable",
+            );
+        }
+        hex::encode(hasher.finalize())
+    } else {
+        orig_sha256
+    };
 
     let _ = sqlx::query("UPDATE payloads SET download_count = download_count + 1 WHERE id = ?1")
         .bind(&payload_id)
         .execute(&state.pool)
         .await;
+
+    let session_token = format!("kms_{}", Uuid::new_v4().simple());
+    state.rate_limiter.create_session(
+        session_token.clone(),
+        access.app_id.clone(),
+        access.card_id.clone(),
+        card_code.to_string(),
+        device_id.to_string(),
+    );
 
     record_audit(
         &state.pool,
@@ -746,11 +1019,12 @@ async fn payload_stream(
         Some(device_id),
         &ip,
         &format!(
-            "Streamed {} v{} ({} bytes){}",
+            "Streamed {} v{} ({} bytes){}{}",
             filename,
             version,
             size_bytes,
-            if access.activated_now { " [auto-activated]" } else { "" }
+            if access.activated_now { " [auto-activated]" } else { "" },
+            if v2_handshake.is_some() { " [x25519+ed25519]" } else { "" }
         ),
     )
     .await;
@@ -765,11 +1039,11 @@ async fn payload_stream(
             "device_id": device_id,
             "ip_address": ip,
             "version": version,
-            "sha256": sha256,
+            "sha256": final_sha256,
         }),
     );
 
-    let use_enc = body.encrypted.unwrap_or(false);
+    let use_enc = v2_handshake.is_some() || body.encrypted.unwrap_or(false);
     let mut wire_nonce = [0u8; 12];
     let wire_nonce_hex = if use_enc {
         rand::thread_rng().fill_bytes(&mut wire_nonce);
@@ -777,22 +1051,49 @@ async fn payload_stream(
     } else {
         String::new()
     };
-    let transport_key = if use_enc {
-        Some(derive_transport_key(
-            body.api_key.trim(),
+
+    let (transport_key, server_pub_hex, challenge_str) =
+        if let Some((spub, shared, chal)) = v2_handshake {
+            let tkey = derive_x25519_transport_key(&shared, &chal, &wire_nonce_hex);
+            (Some(tkey), Some(spub), Some(chal))
+        } else if use_enc {
+            let tkey = derive_transport_key(
+                body.api_key.trim(),
+                card_code,
+                device_id,
+                &wire_nonce_hex,
+            );
+            (Some(tkey), None, None)
+        } else {
+            (None, None, None)
+        };
+
+    let exp_val = access.expires_at.as_deref().unwrap_or("lifetime");
+    let sig_msg = if let (Some(spub), Some(chal)) = (&server_pub_hex, &challenge_str) {
+        format!(
+            "KAMISM-V2|{}|{}|{}|{}|{}|{}|{}|{}",
+            access.app_id,
             card_code,
             device_id,
-            &wire_nonce_hex,
-        ))
+            chal,
+            spub,
+            wire_nonce_hex,
+            final_sha256,
+            exp_val
+        )
     } else {
-        None
+        format!(
+            "KAMISM-V1|{}|{}|{}|{}|{}|{}",
+            access.app_id, card_code, device_id, wire_nonce_hex, final_sha256, exp_val
+        )
     };
+    let sig_hex = ed25519_sign_hex(&state.config.signing_key_bytes, sig_msg.as_bytes());
 
-    let master_key = state.config.master_key;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
 
     tokio::spawn(async move {
         let mut chunk_idx: u32 = 0;
+        let mut plain_offset: u64 = 0;
         let mut len_buf = [0u8; 4];
 
         loop {
@@ -822,18 +1123,24 @@ async fn payload_stream(
                 break;
             }
 
-            let plain = match decrypt_chunk(&master_key, &disk_nonce, chunk_idx, &disk_cipher) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx
-                        .send(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            e.to_string(),
-                        )))
-                        .await;
-                    break;
-                }
-            };
+            let mut plain =
+                match decrypt_chunk(&master_key, &disk_nonce, chunk_idx, &disk_cipher) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                e.to_string(),
+                            )))
+                            .await;
+                        break;
+                    }
+                };
+
+            if let Some(wm_block) = wm_block_opt.as_ref() {
+                apply_watermark_to_chunk(&mut plain, plain_offset, &wm_offsets, wm_block);
+            }
+            plain_offset += plain.len() as u64;
 
             let out_bytes = if let Some(tkey) = transport_key.as_ref() {
                 let wire_cipher = match encrypt_chunk(tkey, &wire_nonce, chunk_idx, &plain) {
@@ -872,10 +1179,7 @@ async fn payload_stream(
         HeaderValue::from_static("no-transform, no-store, no-cache, must-revalidate, max-age=0"),
     );
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    h.insert(
-        "X-Accel-Buffering",
-        HeaderValue::from_static("no"),
-    );
+    h.insert("X-Accel-Buffering", HeaderValue::from_static("no"));
     h.insert(
         "X-Content-Type-Options",
         HeaderValue::from_static("nosniff"),
@@ -883,7 +1187,7 @@ async fn payload_stream(
     if let Ok(v) = HeaderValue::from_str(&version) {
         h.insert("X-Payload-Version", v);
     }
-    if let Ok(v) = HeaderValue::from_str(&sha256) {
+    if let Ok(v) = HeaderValue::from_str(&final_sha256) {
         h.insert("X-Payload-SHA256", v);
     }
     if let Ok(v) = HeaderValue::from_str(&filename) {
@@ -892,7 +1196,6 @@ async fn payload_stream(
     if let Ok(v) = HeaderValue::from_str(&size_bytes.to_string()) {
         h.insert("X-Payload-Plaintext-Size", v);
     }
-    let exp_val = access.expires_at.as_deref().unwrap_or("lifetime");
     if let Ok(v) = HeaderValue::from_str(exp_val) {
         h.insert("X-License-Expires", v);
     }
@@ -903,8 +1206,26 @@ async fn payload_stream(
     if let Ok(v) = HeaderValue::from_str(&rem_val) {
         h.insert("X-License-Remaining", v);
     }
+    if let Ok(v) = HeaderValue::from_str(&sig_hex) {
+        h.insert("X-License-Signature", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&session_token) {
+        h.insert("X-Session-Token", v);
+    }
 
-    if use_enc {
+    if let Some(spub) = server_pub_hex {
+        h.insert(
+            "X-Payload-Enc",
+            HeaderValue::from_static("x25519-aes-256-gcm-chunked"),
+        );
+        h.insert("X-Payload-Chunk-Size", HeaderValue::from_static("65536"));
+        if let Ok(v) = HeaderValue::from_str(&wire_nonce_hex) {
+            h.insert("X-Payload-Nonce", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&spub) {
+            h.insert("X-Server-Pub", v);
+        }
+    } else if use_enc {
         h.insert(
             "X-Payload-Enc",
             HeaderValue::from_static("aes-256-gcm-chunked"),
@@ -921,4 +1242,101 @@ async fn payload_stream(
     }
 
     resp
+}
+
+async fn heartbeat(
+    State(state): State<AppState>,
+    maybe_addr: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(body): Json<HeartbeatRequest>,
+) -> Response {
+    let peer = maybe_addr.map(|Extension(ConnectInfo(addr))| addr);
+    let ip = extract_client_ip(peer, &headers, &state.config.trusted_proxies);
+
+    if !state.rate_limiter.check("heartbeat", &ip, 30, 60) {
+        return err_resp(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let app_id = body.app_id.trim();
+    let session_token = body.session_token.trim();
+    let device_id = body.device_id.trim();
+    let challenge = body.challenge.trim();
+
+    if session_token.is_empty() || device_id.is_empty() || challenge.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid heartbeat request");
+    }
+    if !(16..=64).contains(&challenge.len()) || !challenge.chars().all(|c| c.is_ascii_hexdigit()) {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid challenge");
+    }
+
+    if let Some(msg) = check_maintenance(&state).await {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, &msg);
+    }
+
+    if let Some(reason) = is_blacklisted(&state, &ip, device_id).await {
+        return err_resp(StatusCode::FORBIDDEN, reason);
+    }
+
+    let Some(sess) = state
+        .rate_limiter
+        .touch_session(session_token, app_id, device_id)
+    else {
+        return err_resp(StatusCode::UNAUTHORIZED, "Session expired");
+    };
+
+    let card: Option<(String, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT status, duration_seconds, metadata, expires_at FROM cards WHERE id = ?1",
+    )
+    .bind(&sess.card_id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    let Some((status, duration_secs, metadata_str, expires_at)) = card else {
+        return err_resp(StatusCode::FORBIDDEN, "License key revoked");
+    };
+    if status != "active" {
+        return err_resp(StatusCode::FORBIDDEN, "License key is not active");
+    }
+
+    let now = Utc::now();
+    let remaining_seconds = if duration_secs > 0 {
+        if let Some(exp) = expires_at.as_deref().and_then(parse_iso) {
+            if exp <= now {
+                let _ = sqlx::query("UPDATE cards SET status = 'expired' WHERE id = ?1")
+                    .bind(&sess.card_id)
+                    .execute(&state.pool)
+                    .await;
+                return err_resp(StatusCode::FORBIDDEN, "License key has expired");
+            }
+            (exp - now).num_seconds().max(0)
+        } else {
+            -1
+        }
+    } else {
+        -1
+    };
+
+    let mut mask_bytes = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut mask_bytes);
+    let rolling_mask = hex::encode(mask_bytes);
+    let chal_lower = challenge.to_ascii_lowercase();
+    let sig_msg = format!(
+        "KAMISM-HB|{}|{}|{}|{}|{}",
+        session_token, device_id, chal_lower, remaining_seconds, rolling_mask
+    );
+    let signature = ed25519_sign_hex(&state.config.signing_key_bytes, sig_msg.as_bytes());
+    let metadata: Value = serde_json::from_str(&metadata_str).unwrap_or_else(|_| json!({}));
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "success": true,
+            "remaining_seconds": remaining_seconds,
+            "rolling_mask": rolling_mask,
+            "metadata": metadata,
+            "signature": signature,
+        })),
+    )
+        .into_response()
 }
