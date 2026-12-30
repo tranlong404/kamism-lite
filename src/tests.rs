@@ -1,18 +1,19 @@
 use crate::{
     build_app,
-    config::Config,
+    config::{CidrBlock, Config},
     crypto::{decrypt_chunk, decrypt_text, derive_transport_key, encrypt_text, generate_card_code},
-    rate_limit::RateLimiter,
+    rate_limit::{extract_client_ip, RateLimiter},
     state::AppState,
 };
 use axum::{
     body::Body,
-    http::{header, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqlitePoolOptions;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,6 +37,7 @@ async fn test_app() -> (axum::Router, PathBuf) {
     std::fs::create_dir_all(&payload_dir).unwrap();
 
     let config = Arc::new(Config {
+        bind_addr: "127.0.0.1".into(),
         port: 3000,
         db_path: ":memory:".into(),
         payload_dir: payload_dir.to_string_lossy().to_string(),
@@ -45,6 +47,7 @@ async fn test_app() -> (axum::Router, PathBuf) {
         jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef".into(),
         master_key: [7u8; 32],
         trusted_proxies: vec![],
+        allowed_origins: vec![],
     });
 
     let state = AppState {
@@ -251,6 +254,103 @@ async fn full_license_lifecycle_flow() {
     let _ = std::fs::remove_dir_all(&payload_dir);
 }
 
+#[test]
+fn trusted_proxy_cf_connecting_ip() {
+    let mut headers = HeaderMap::new();
+    headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.42"));
+    let trusted = vec![CidrBlock::parse("127.0.0.1").unwrap()];
+    let local_peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+    let remote_peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+
+    assert_eq!(
+        extract_client_ip(Some(local_peer), &headers, &trusted),
+        "203.0.113.42"
+    );
+    assert_eq!(
+        extract_client_ip(Some(remote_peer), &headers, &trusted),
+        "198.51.100.7"
+    );
+}
+
+#[tokio::test]
+async fn security_headers_lockout_and_input_bounds() {
+    let (app, payload_dir) = test_app().await;
+
+    // 1. Security headers + no wildcard CORS
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    assert_eq!(
+        health_resp.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+        "DENY"
+    );
+    assert_eq!(
+        health_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert!(health_resp
+        .headers()
+        .get("content-security-policy")
+        .is_some());
+    assert!(health_resp
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    // 2. Oversized device_id rejected with 400
+    let long_dev = "x".repeat(300);
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/payload/stream",
+        None,
+        Some(json!({
+            "app_id": "a",
+            "api_key": "k",
+            "card_code": "C-1",
+            "device_id": long_dev
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. Adaptive login lockout after 5 failed attempts
+    for _ in 0..5 {
+        let (lst, _) = json_req(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({ "username": "admin", "password": "wrong-password-123" })),
+        )
+        .await;
+        assert_eq!(lst, StatusCode::UNAUTHORIZED);
+    }
+    let (locked_st, _) = json_req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "super-strong-test-password-123" })),
+    )
+    .await;
+    assert_eq!(locked_st, StatusCode::TOO_MANY_REQUESTS);
+
+    let _ = std::fs::remove_dir_all(&payload_dir);
+}
+
 #[tokio::test]
 async fn payload_upload_and_stream_flow() {
     let (app, payload_dir) = test_app().await;
@@ -441,6 +541,103 @@ async fn payload_upload_and_stream_flow() {
     .await;
     assert_eq!(bad_st, StatusCode::FORBIDDEN);
     assert_eq!(bad_json["success"], false);
+
+    let _ = std::fs::remove_dir_all(&payload_dir);
+}
+
+#[test]
+fn trusted_proxy_cf_connecting_ip() {
+    let mut headers = HeaderMap::new();
+    headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.42"));
+    let trusted = vec![CidrBlock::parse("127.0.0.1").unwrap()];
+    let local_peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+    let remote_peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+
+    assert_eq!(
+        extract_client_ip(Some(local_peer), &headers, &trusted),
+        "203.0.113.42"
+    );
+    assert_eq!(
+        extract_client_ip(Some(remote_peer), &headers, &trusted),
+        "198.51.100.7"
+    );
+}
+
+#[tokio::test]
+async fn security_headers_lockout_and_input_bounds() {
+    let (app, payload_dir) = test_app().await;
+
+    // 1. Security headers + no wildcard CORS
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    assert_eq!(
+        health_resp.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+        "DENY"
+    );
+    assert_eq!(
+        health_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert!(health_resp
+        .headers()
+        .get("content-security-policy")
+        .is_some());
+    assert!(health_resp
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    // 2. Oversized device_id rejected with 400
+    let long_dev = "x".repeat(300);
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/payload/stream",
+        None,
+        Some(json!({
+            "app_id": "a",
+            "api_key": "k",
+            "card_code": "C-1",
+            "device_id": long_dev
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. Adaptive login lockout after 5 failed attempts
+    for _ in 0..5 {
+        let (lst, _) = json_req(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({ "username": "admin", "password": "wrong-password-123" })),
+        )
+        .await;
+        assert_eq!(lst, StatusCode::UNAUTHORIZED);
+    }
+    let (locked_st, _) = json_req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "super-strong-test-password-123" })),
+    )
+    .await;
+    assert_eq!(locked_st, StatusCode::TOO_MANY_REQUESTS);
 
     let _ = std::fs::remove_dir_all(&payload_dir);
 }

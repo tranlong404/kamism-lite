@@ -62,6 +62,7 @@ impl CidrBlock {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub bind_addr: String,
     pub port: u16,
     pub db_path: String,
     pub payload_dir: String,
@@ -71,10 +72,19 @@ pub struct Config {
     pub jwt_secret: String,
     pub master_key: [u8; 32],
     pub trusted_proxies: Vec<CidrBlock>,
+    pub allowed_origins: Vec<String>,
 }
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        let bind_addr = env::var("BIND_ADDR")
+            .unwrap_or_else(|_| "0.0.0.0".to_string())
+            .trim()
+            .to_string();
+        bind_addr
+            .parse::<IpAddr>()
+            .context("BIND_ADDR must be a valid IP address")?;
+
         let port: u16 = env::var("PORT")
             .unwrap_or_else(|_| "3000".to_string())
             .parse()
@@ -147,7 +157,18 @@ impl Config {
             }
         }
 
+        let mut allowed_origins = Vec::new();
+        if let Ok(raw) = env::var("ALLOWED_ORIGINS") {
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    allowed_origins.push(trimmed.to_string());
+                }
+            }
+        }
+
         Ok(Self {
+            bind_addr,
             port,
             db_path,
             payload_dir,
@@ -157,6 +178,7 @@ impl Config {
             jwt_secret,
             master_key,
             trusted_proxies,
+            allowed_origins,
         })
     }
 }

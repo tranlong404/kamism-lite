@@ -90,6 +90,26 @@ fn err_resp(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "success": false, "message": message }))).into_response()
 }
 
+fn validate_client_inputs(
+    card_code: &str,
+    device_id: &str,
+    device_name: &str,
+) -> Result<(), &'static str> {
+    if device_id.is_empty() || card_code.is_empty() {
+        return Err("License key and device ID are required");
+    }
+    if card_code.len() > 128 {
+        return Err("License key is too long");
+    }
+    if device_id.len() > 256 {
+        return Err("Device ID is too long");
+    }
+    if device_name.len() > 128 {
+        return Err("Device name is too long");
+    }
+    Ok(())
+}
+
 async fn check_maintenance(state: &AppState) -> Option<String> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT key, value FROM settings WHERE key IN ('maintenance_mode', 'maintenance_message')",
@@ -373,11 +393,10 @@ async fn activate(
     }
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
-    if device_id.is_empty() || card_code.is_empty() {
-        return err_json("License key and device ID are required");
-    }
-
     let dev_name = body.device_name.as_deref().unwrap_or("").trim();
+    if let Err(msg) = validate_client_inputs(card_code, device_id, dev_name) {
+        return err_json(msg);
+    }
     let access = match authorize_license(
         &state,
         &ip,
@@ -448,8 +467,8 @@ async fn verify(
     }
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
-    if device_id.is_empty() || card_code.is_empty() {
-        return err_json("License key and device ID are required");
+    if let Err(msg) = validate_client_inputs(card_code, device_id, "") {
+        return err_json(msg);
     }
 
     let access = match authorize_license(
@@ -520,8 +539,8 @@ async fn unbind(
     }
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
-    if device_id.is_empty() || card_code.is_empty() {
-        return err_json("License key and device ID are required");
+    if let Err(msg) = validate_client_inputs(card_code, device_id, "") {
+        return err_json(msg);
     }
 
     if let Some(msg) = check_maintenance(&state).await {
@@ -603,11 +622,10 @@ async fn payload_meta(
     }
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
-    if device_id.is_empty() || card_code.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "License key and device ID are required");
-    }
-
     let dev_name = body.device_name.as_deref().unwrap_or("").trim();
+    if let Err(msg) = validate_client_inputs(card_code, device_id, dev_name) {
+        return err_resp(StatusCode::BAD_REQUEST, msg);
+    }
     let access = match authorize_license(
         &state,
         &ip,
@@ -667,11 +685,10 @@ async fn payload_stream(
     }
     let device_id = body.device_id.trim();
     let card_code = body.card_code.trim();
-    if device_id.is_empty() || card_code.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "License key and device ID are required");
-    }
-
     let dev_name = body.device_name.as_deref().unwrap_or("").trim();
+    if let Err(msg) = validate_client_inputs(card_code, device_id, dev_name) {
+        return err_resp(StatusCode::BAD_REQUEST, msg);
+    }
     let access = match authorize_license(
         &state,
         &ip,

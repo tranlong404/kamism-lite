@@ -10,14 +10,23 @@ struct Bucket {
     window_start: Instant,
 }
 
+#[derive(Debug)]
+struct FailureState {
+    count: u32,
+    locked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
 pub struct RateLimiter {
     buckets: DashMap<String, Bucket>,
+    failures: DashMap<String, FailureState>,
 }
 
 impl RateLimiter {
     pub fn new() -> Self {
         Self {
             buckets: DashMap::new(),
+            failures: DashMap::new(),
         }
     }
 
@@ -27,7 +36,6 @@ impl RateLimiter {
         let now = Instant::now();
         let window = Duration::from_secs(window_secs);
 
-        // Periodic lightweight sweep when map grows large
         if self.buckets.len() > 10_000 {
             self.buckets
                 .retain(|_, v| now.duration_since(v.window_start) < Duration::from_secs(300));
@@ -51,6 +59,52 @@ impl RateLimiter {
         entry.count += 1;
         true
     }
+
+    pub fn is_locked(&self, key: &str) -> bool {
+        let now = Instant::now();
+        if let Some(entry) = self.failures.get(key) {
+            if let Some(until) = entry.locked_until {
+                return now < until;
+            }
+        }
+        false
+    }
+
+    /// Records a failed auth attempt; returns true when the key newly transitions into lockout.
+    pub fn record_failure(&self, key: &str, threshold: u32, lock_secs: u64) -> bool {
+        let now = Instant::now();
+        if self.failures.len() > 10_000 {
+            self.failures
+                .retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(3600));
+        }
+
+        let mut entry = self.failures.entry(key.to_string()).or_insert(FailureState {
+            count: 0,
+            locked_until: None,
+            last_seen: now,
+        });
+
+        if let Some(until) = entry.locked_until {
+            if now < until {
+                entry.last_seen = now;
+                return false;
+            }
+            entry.count = 0;
+            entry.locked_until = None;
+        }
+
+        entry.last_seen = now;
+        entry.count = entry.count.saturating_add(1);
+        if entry.count >= threshold {
+            entry.locked_until = Some(now + Duration::from_secs(lock_secs));
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_failures(&self, key: &str) {
+        self.failures.remove(key);
+    }
 }
 
 pub fn extract_client_ip(
@@ -65,8 +119,12 @@ pub fn extract_client_ip(
     };
 
     if is_trusted {
+        if let Some(cf_ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+            if let Ok(ip) = cf_ip.trim().parse::<IpAddr>() {
+                return ip.to_string();
+            }
+        }
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            // Walk right-to-left skipping trusted proxies; take first untrusted IP
             let ips: Vec<IpAddr> = xff
                 .split(',')
                 .filter_map(|s| s.trim().parse::<IpAddr>().ok())

@@ -2,7 +2,7 @@ use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Utc};
 use hmac::{Hmac, Mac};
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,7 @@ const CARD_CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Claims {
     pub sub: String,
+    pub iss: String,
     pub exp: usize,
     pub iat: usize,
 }
@@ -79,11 +80,12 @@ pub fn issue_jwt(username: &str, secret: &str) -> Result<String> {
     let exp = now + Duration::hours(24);
     let claims = Claims {
         sub: username.to_string(),
+        iss: "kamism-lite".to_string(),
         iat: now.timestamp() as usize,
         exp: exp.timestamp() as usize,
     };
     encode(
-        &Header::default(),
+        &Header::new(Algorithm::HS256),
         &claims,
         &EncodingKey::from_secret(secret.as_bytes()),
     )
@@ -91,10 +93,12 @@ pub fn issue_jwt(username: &str, secret: &str) -> Result<String> {
 }
 
 pub fn verify_jwt(token: &str, secret: &str) -> Result<Claims> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.set_issuer(&["kamism-lite"]);
     let data = decode::<Claims>(
         token,
         &DecodingKey::from_secret(secret.as_bytes()),
-        &Validation::default(),
+        &validation,
     )
     .map_err(|e| anyhow!("Invalid token: {}", e))?;
     Ok(data.claims)

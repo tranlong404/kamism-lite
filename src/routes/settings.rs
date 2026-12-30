@@ -80,7 +80,12 @@ async fn update_settings(
 }
 
 async fn download_backup(State(state): State<AppState>) -> Result<Response, AppError> {
-    let tmp_path = std::env::temp_dir().join(format!("kamism-backup-{}.db", Uuid::new_v4()));
+    let backup_dir = std::path::Path::new(&state.config.db_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let tmp_path = backup_dir.join(format!(".kamism-backup-{}.db", Uuid::new_v4()));
     let tmp_str = tmp_path.to_string_lossy().to_string();
 
     sqlx::query("VACUUM INTO ?1")

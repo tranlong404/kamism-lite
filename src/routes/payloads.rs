@@ -144,6 +144,13 @@ async fn upload_payload(
                 let mut file = tokio::fs::File::create(&full_path)
                     .await
                     .map_err(anyhow::Error::from)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .await;
+                }
 
                 let mut base_nonce = [0u8; 12];
                 rand::thread_rng().fill_bytes(&mut base_nonce);

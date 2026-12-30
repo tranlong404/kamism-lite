@@ -12,31 +12,43 @@ mod webhook;
 mod tests;
 
 use crate::{config::Config, rate_limit::RateLimiter, state::AppState};
-use axum::Router;
+use axum::{middleware as axum_mw, Router};
 use chrono::{Duration, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 pub fn build_app(state: AppState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
+    let mut cors = CorsLayer::new()
         .allow_methods(Any)
         .allow_headers(Any)
         .expose_headers(Any);
+
+    if !state.config.allowed_origins.is_empty() {
+        let origins: Vec<axum::http::HeaderValue> = state
+            .config
+            .allowed_origins
+            .iter()
+            .filter_map(|o| axum::http::HeaderValue::from_str(o).ok())
+            .collect();
+        if !origins.is_empty() {
+            cors = cors.allow_origin(AllowOrigin::list(origins));
+        }
+    }
 
     Router::new()
         .nest("/api", routes::api_router(state.clone()))
         .fallback(static_files::serve_spa)
         .layer(CatchPanicLayer::new())
         .layer(cors)
+        .layer(axum_mw::from_fn(middleware::security_headers))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -101,7 +113,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let app = build_app(state);
-    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let bind_ip: IpAddr = config.bind_addr.parse()?;
+    let addr = SocketAddr::new(bind_ip, config.port);
     tracing::info!("KamiSM Lite listening on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
